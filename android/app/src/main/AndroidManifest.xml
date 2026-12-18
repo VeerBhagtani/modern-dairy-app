@@ -6,9 +6,12 @@
          localStorage holding the session token, the customer account
          records and the admin credential hash. Nothing in this app needs
          backing up; it all rebuilds from the server or a fresh sign-in.
-         dataExtractionRules is the Android 12+ equivalent. -->
+         dataExtractionRules is the Android 12+ equivalent.
+         usesCleartextTraffic="false": every endpoint the app uses is HTTPS;
+         stated explicitly so no library default can turn plain HTTP back on. -->
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"
         android:icon="@mipmap/ic_launcher"

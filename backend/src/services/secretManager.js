@@ -13,8 +13,6 @@ const PROJECT_ID = process.env.GCP_PROJECT_ID;
 //   - jwt-signing-key: whoever knows it can mint admin and customer tokens
 //     forever. It used to be listed here, so an admin session could plant a
 //     key of its own choosing and keep access after the password was changed.
-//   - twilio-*: the customer OTP account. Whoever controls it can read every
-//     sign-in code (same reason as the Message Central and recovery secrets).
 //   - otp-*, admin-recovery-phones: see messageCentralClient / adminRecovery.
 const KNOWN_SECRETS = {
   gofrugal: 'gofrugal-api-key',

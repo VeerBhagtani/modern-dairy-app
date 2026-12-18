@@ -79,14 +79,25 @@ const db = {
   },
 };
 const audit = [];
-const firebaseAdmin = { auth: () => ({ verifyIdToken: async () => { throw new Error('not a firebase token'); } }) };
+// Stand-in for firebase-admin's verifyIdToken. Test tokens look like
+// "fb:<uid>:<+91phone>"; anything else is rejected the way the real SDK
+// rejects a malformed token. The real SDK is exercised against the Auth
+// emulator in tests/backend-auth.emulator.mjs.
+const firebaseAdmin = { auth: () => ({
+  verifyIdToken: async (t) => {
+    const m = /^fb:([\w-]+):(\+91\d{10})$/.exec(String(t));
+    if (!m) throw Object.assign(new Error('Decoding Firebase ID token failed'), { code: 'auth/argument-error' });
+    return { uid: m[1], phone_number: m[2], firebase: { sign_in_provider: 'phone' } };
+  },
+  revokeRefreshTokens: async () => {},
+}) };
+const fbToken = (uid, phone) => `fb:${uid}:+91${phone}`;
 
 // ---------- other stand-ins ----------
 const JWT_KEY = 'test-only-signing-key-not-a-real-secret';
 const secretsSet = [];
 let gstBehaviour = 'active';
 const PROVIDER_LEAK = 'ACCT_SID_AC0000LEAK';
-let smsBehaviour = 'ok';
 
 function stub(rel, exports) {
   const file = require.resolve(rel);
@@ -105,13 +116,6 @@ stub('./src/services/gstClient', {
     if (gstBehaviour === 'invalid') { const e = new Error(`provider says no ${PROVIDER_LEAK}`); e.code = 'INVALID_GSTIN'; throw e; }
     return { gstin, legalName: 'Test Foods Pvt Ltd', tradeName: 'Test Foods', status: gstBehaviour === 'cancelled' ? 'Cancelled' : 'Active' };
   },
-});
-stub('./src/services/smsClient', {
-  sendOTP: async () => {
-    if (smsBehaviour === 'fail') { const e = new Error(`SMS send failed (400): {"account":"${PROVIDER_LEAK}"}`); e.code = 'PROVIDER_ERROR'; throw e; }
-    return {};
-  },
-  checkOTP: async (_p, code) => code === '123456',
 });
 const passThrough = (req, res, next) => next();
 const realLimits = require('./src/middleware/rateLimit');
@@ -136,57 +140,60 @@ async function call(p, body, token) {
 }
 const customers = () => [...store.entries()].filter(([k]) => /^customers\/[^/]+$/.test(k)).map(([, v]) => v);
 const byPhone = (p) => customers().find((c) => c.phone === p);
-const ADMIN_TOKEN = jwt.sign({ sub: 'test-admin', type: 'admin' }, JWT_KEY, { algorithm: 'HS256', expiresIn: '5m' });
+store.set('admins/test-admin', { name: 'Test admin' });
+const ADMIN_TOKEN = await require('./src/middleware/adminAuth').issueAdminToken('test-admin');
 const GSTIN = '27AAPFU0939F1ZV';
 
 try {
   // ── Finding: anyone could open a wholesale (b2b) account ────────────────
-  let r = await call('/auth/b2b/verify-otp', { phone: '9811100001', otp: '123456', name: 'Mallory' });
+  // (Sign-in is now Firebase phone auth; the b2b rule moved with it.)
+  const signIn = (phone, extra = {}) => call('/auth/firebase', { idToken: fbToken('u' + phone, phone), ...extra });
+  let r = await signIn('9811100001', { mode: 'b2b', name: 'Mallory' });
   ok(r.status === 400 && !byPhone('9811100001'), 'b2b sign-up with no GSTIN is refused and creates no account');
 
   gstBehaviour = 'invalid';
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100002', otp: '123456', gstin: GSTIN });
+  r = await signIn('9811100002', { mode: 'b2b', gstin: GSTIN });
   ok(r.status === 400 && !byPhone('9811100002'), 'b2b sign-up with a GSTIN the provider rejects is refused');
   ok(!r.text.includes(PROVIDER_LEAK), 'the provider\'s error text is not passed to the caller');
 
   gstBehaviour = 'cancelled';
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100003', otp: '123456', gstin: GSTIN });
+  r = await signIn('9811100003', { mode: 'b2b', gstin: GSTIN });
   ok(r.status === 400 && !byPhone('9811100003'), 'b2b sign-up with a cancelled GSTIN is refused');
 
   gstBehaviour = 'unconfigured';
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100004', otp: '123456', gstin: GSTIN });
+  r = await signIn('9811100004', { mode: 'b2b', gstin: GSTIN });
   ok(r.status === 503 && !byPhone('9811100004'), 'with GST checks unavailable, no b2b account is created (fails closed)');
 
   gstBehaviour = 'active';
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100005', otp: '000000', gstin: GSTIN });
-  ok(r.status === 400 && !byPhone('9811100005'), 'a wrong OTP still creates nothing');
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100005', otp: '123456', gstin: GSTIN, company: null });
+  r = await call('/auth/firebase', { idToken: 'not-a-real-token-at-all-xx', mode: 'b2b', gstin: GSTIN });
+  ok(r.status === 401 && !byPhone('9811100005'), 'an unverifiable sign-in still creates nothing');
+  r = await signIn('9811100005', { mode: 'b2b', gstin: GSTIN, company: null });
   const b2b = byPhone('9811100005');
   ok(r.status === 200 && b2b && b2b.customerType === 'b2b' && b2b.gstVerified && b2b.gstVerified.status === 'Active',
     'b2b sign-up with an active GSTIN succeeds and records what was verified (company: null accepted)');
   ok(b2b && b2b.gstin === GSTIN, 'the stored GSTIN is the verified one');
 
-  r = await call('/auth/b2c/verify-otp', { phone: '9811100006', otp: '123456', name: 'Asha' });
+  r = await signIn('9811100006', { name: 'Asha' });
   ok(r.status === 200 && byPhone('9811100006')?.customerType === 'b2c', 'personal sign-up needs no GSTIN');
-  r = await call('/auth/b2b/verify-otp', { phone: '9811100006', otp: '123456', gstin: GSTIN });
+  r = await signIn('9811100006', { mode: 'b2b', gstin: GSTIN });
   ok(r.status === 200 && byPhone('9811100006').customerType === 'b2c', 'an existing personal account cannot upgrade itself via the b2b route');
 
   // ── Finding: provider error bodies reached the client ───────────────────
-  smsBehaviour = 'fail';
-  r = await call('/auth/b2c/send-otp', { phone: '9811100007' });
-  ok(r.status === 502 && !r.text.includes(PROVIDER_LEAK), 'SMS provider failure returns a generic message');
-  smsBehaviour = 'ok';
+  gstBehaviour = 'invalid';
+  r = await call('/auth/b2b/verify-gstin', { gstin: GSTIN });
+  ok(r.status === 400 && !r.text.includes(PROVIDER_LEAK), 'GST provider failure returns a generic message');
+  gstBehaviour = 'active';
 
   // ── Finding: refresh tokens could not be revoked; no logout ────────────
-  r = await call('/auth/b2c/verify-otp', { phone: '9811100008', otp: '123456' });
+  r = await signIn('9811100008');
   const { accessToken, refreshToken } = r.json.data || {};
   ok(!!accessToken && !!refreshToken, 'sign-in returns tokens');
   ok(jwt.decode(refreshToken).v === 0, 'refresh token carries the account\'s token version');
   r = await call('/auth/refresh', { refreshToken });
   ok(r.status === 200 && !!r.json.data?.accessToken, 'refresh works before logout');
-  const legacy = jwt.sign({ sub: jwt.decode(refreshToken).sub, type: 'refresh' }, JWT_KEY, { algorithm: 'HS256', expiresIn: '1h' });
-  r = await call('/auth/refresh', { refreshToken: legacy });
-  ok(r.status === 200, 'a refresh token issued before this change (no version) still works until logout');
+  const noVersion = jwt.sign({ sub: jwt.decode(refreshToken).sub, type: 'refresh' }, JWT_KEY, { algorithm: 'HS256', expiresIn: '1h', audience: 'md-customer' });
+  r = await call('/auth/refresh', { refreshToken: noVersion });
+  ok(r.status === 200, 'a refresh token with no version counts as version 0 until logout');
   r = await call('/auth/logout', {}, null);
   ok(r.status === 401, 'logout needs an access token');
   r = await call('/auth/logout', {}, refreshToken);
@@ -195,8 +202,8 @@ try {
   ok(r.status === 200 && byPhone('9811100008').tokenVersion === 1, 'logout bumps the token version');
   r = await call('/auth/refresh', { refreshToken });
   ok(r.status === 401, 'refresh token is dead after logout');
-  r = await call('/auth/refresh', { refreshToken: legacy });
-  ok(r.status === 401, 'pre-change refresh token is dead after logout too');
+  r = await call('/auth/refresh', { refreshToken: noVersion });
+  ok(r.status === 401, 'version-less refresh token is dead after logout too');
 
   // ── Finding: delisted products could be ordered through the API ────────
   const custId = jwt.decode(accessToken).sub;
@@ -227,7 +234,7 @@ try {
   r = await call(`/admin/wallet/${custId}/confirm-topup`, { ledgerEntryId: 'dep1' }, ADMIN_TOKEN);
   ok(r.status === 400 && bal() === 2600, 'confirming the same deposit twice does not credit twice');
   r = await call(`/admin/wallet/${custId}/confirm-topup`, { ledgerEntryId: 'dep1' }, accessToken);
-  ok(r.status === 403 && bal() === 2600, 'a customer token cannot reach admin wallet routes');
+  ok((r.status === 401 || r.status === 403) && bal() === 2600, 'a customer token cannot reach admin wallet routes');
 
   // ── Finding: the admin API could overwrite the JWT key / OTP account ───
   for (const key of ['jwt-signing-key', 'twilio_auth_token', 'twilio_account_sid', 'twilio_verify_service_sid']) {
@@ -239,9 +246,8 @@ try {
     'no signing key, OTP or recovery secret is in the admin-writable list');
   r = await call('/admin/secrets', { key: 'gofrugal', value: 'test-value' }, ADMIN_TOKEN);
   ok(r.status === 200 && secretsSet.includes('gofrugal'), 'ordinary integration keys can still be set by the admin');
-  const sms = read('backend/src/services/smsClient.js');
-  ok(/getSecret\('twilio-account-sid'\)/.test(sms) && /getSecret\('twilio-auth-token'\)/.test(sms),
-    'Twilio credentials are read by raw secret id');
+  ok(!fs.existsSync(path.join(ROOT, 'backend/src/services/smsClient.js')),
+    'the server-side Twilio OTP client is gone (customer sign-in is Firebase phone auth)');
 } finally {
   server.close();
 }
@@ -257,7 +263,7 @@ try {
     ok(!runBlocks.some((b) => /\$\{\{\s*(github\.event\.inputs|inputs\.|github\.head_ref|github\.event\.(pull_request|issue|comment))/.test(b)),
       `${f} never pastes caller input into a shell script`);
   }
-  const rel = read('.github/workflows/build-release-aab.yml');
+  const rel = read('.github/workflows/build-release.yml');
   ok(!/run:.*\$\{\{\s*secrets\./.test(rel), 'release keystore is passed through env, not script text');
 }
 

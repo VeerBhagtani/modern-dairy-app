@@ -1,21 +1,38 @@
 const router = require('express').Router();
 const { v4: uuid } = require('uuid');
-const { col, FieldValue } = require('../services/firestore');
+const { col, db, admin, FieldValue, writeAuditLog } = require('../services/firestore');
 const { issueTokens, verifyToken, requireAuth } = require('../middleware/auth');
-const { authLimiter, otpPhoneLimiter } = require('../middleware/rateLimit');
-const { isValidPhone, isValidOtp, isValidGstin, isBoundedString, isOptionalBoundedString } = require('../middleware/validate');
+const { authLimiter } = require('../middleware/rateLimit');
+const { isValidGstin, isBoundedString, isOptionalBoundedString } = require('../middleware/validate');
 const gst = require('../services/gstClient');
-const sms = require('../services/smsClient');
 
-function toE164(phone) {
-  const digits = String(phone).replace(/\D/g, '').slice(-10);
-  return `+91${digits}`;
-}
+/* Customer sign-in is Firebase Phone Authentication.
+
+   The phone number is proven by Firebase (SMS code, reCAPTCHA / app checks)
+   and arrives here inside a Firebase ID token, which firebase-admin verifies:
+   signature, issuer, audience, expiry and — with checkRevoked — revocation and
+   disabled users. The phone number is read ONLY from that verified token;
+   nothing the client says about its phone number is believed.
+
+   The old routes (/b2b/register, /:mode/send-otp, /:mode/verify-otp) checked
+   an OTP through this server's own Twilio account. They are gone: this
+   backend has never been deployed, so no client was using them, and keeping
+   a second sign-in path would keep a second thing to attack.
+
+   Account linking. customer_phones/<10-digit phone> -> { customerId } is the
+   one-per-phone index, written in the same transaction that creates or
+   links the customer. Two first sign-ins for one number at the same moment
+   both read "no index", both try to write it, and Firestore lets only one
+   transaction commit; the other retries, finds the index and links to the
+   same customer. Customer records created before the index existed are found
+   by their phone field and linked on first sign-in, so no existing customer
+   or order history is orphaned. */
+
+router.use(authLimiter);
 
 // What a provider failure may say to the caller. Provider errors carry up to
 // 300 characters of the provider's own response body (account ids, internal
-// codes, sometimes the phone number); that is for the server log, never the
-// client. Only our own fixed messages pass through.
+// codes); that is for the server log, never the client.
 function providerFailure(res, e, fallback) {
   if (e && e.code === 'NOT_CONFIGURED') {
     return res.status(503).json({ success: false, message: 'This service is not available right now. Please try again later.' });
@@ -24,13 +41,7 @@ function providerFailure(res, e, fallback) {
   return res.status(e && e.code === 'INVALID_GSTIN' ? 400 : 502).json({ success: false, message: fallback });
 }
 
-// Every auth-sensitive route gets both limiters: 5/15min per IP, and (where
-// the body carries a phone number) an additional 5/15min per phone number so
-// an attacker can't spread an SMS-bombing attack against one victim across
-// many source IPs.
-router.use(authLimiter, otpPhoneLimiter);
-
-// POST /auth/b2b/verify-gstin { gstin, companyName }
+// POST /auth/b2b/verify-gstin { gstin, companyName } — lookup for the sign-up form.
 router.post('/b2b/verify-gstin', async (req, res) => {
   const { gstin, companyName } = req.body || {};
   if (!isValidGstin(gstin)) return res.status(400).json({ success: false, message: 'A valid GSTIN is required' });
@@ -43,120 +54,154 @@ router.post('/b2b/verify-gstin', async (req, res) => {
   }
 });
 
-// POST /auth/b2b/register { gstin, companyName, name, phone, gstData }
-// Registration only stages the profile; the account is created on OTP verify.
-router.post('/b2b/register', async (req, res) => {
-  const { gstin, name, phone } = req.body || {};
-  if (!isValidGstin(gstin)) return res.status(400).json({ success: false, message: 'A valid GSTIN is required' });
-  if (!isValidPhone(phone)) return res.status(400).json({ success: false, message: 'A valid 10-digit mobile number is required' });
-  if (!isBoundedString(name, { min: 1, max: 100 })) return res.status(400).json({ success: false, message: 'A valid name is required' });
+const PHONE_FROM_TOKEN = /^\+91([6-9]\d{9})$/;
+const FIREBASE_REJECT = {
+  'auth/id-token-expired': 'expired',
+  'auth/id-token-revoked': 'revoked',
+  'auth/user-disabled': 'disabled',
+};
+
+// Verified phone identity from a Firebase ID token, or { error }.
+async function phoneIdentity(idToken) {
+  let decoded;
   try {
-    await sms.sendOTP(toE164(phone));
-    res.json({ success: true });
+    decoded = await admin.auth().verifyIdToken(idToken, true);
   } catch (e) {
-    providerFailure(res, e, 'Could not send the code. Please try again.');
+    return { error: FIREBASE_REJECT[e && e.code] || 'invalid' };
   }
-});
+  if (decoded.firebase?.sign_in_provider !== 'phone') return { error: 'not_phone' };
+  const m = PHONE_FROM_TOKEN.exec(String(decoded.phone_number || ''));
+  if (!m) return { error: 'not_phone' };
+  return { uid: decoded.uid, phone: m[1] };
+}
 
-// POST /auth/b2b/send-otp { phone }  and  POST /auth/b2c/send-otp { phone, name }
-router.post('/:mode(b2b|b2c)/send-otp', async (req, res) => {
-  const { phone, name } = req.body || {};
-  if (!isValidPhone(phone)) return res.status(400).json({ success: false, message: 'A valid 10-digit mobile number is required' });
-  if (!isOptionalBoundedString(name, { max: 100 })) return res.status(400).json({ success: false, message: 'name is too long' });
+const REJECT_MESSAGE = {
+  expired: 'Your verification has expired. Please verify your number again.',
+  revoked: 'This sign-in was cancelled. Please verify your number again.',
+  disabled: 'This account has been disabled. Please contact Modern Dairy.',
+  not_phone: 'Please sign in by verifying your mobile number.',
+  invalid: 'Sign-in could not be verified. Please try again.',
+};
+
+async function findCustomerId(tx, phone) {
+  const idx = await tx.get(db.collection('customer_phones').doc(phone));
+  if (idx.exists && idx.data().customerId) return { id: idx.data().customerId, indexed: true };
+  const legacy = await tx.get(col.customers().where('phone', '==', phone).limit(1));
+  if (!legacy.empty) return { id: legacy.docs[0].id, indexed: false };
+  return null;
+}
+
+async function verifiedActiveGstin(gstin) {
+  let check;
   try {
-    await sms.sendOTP(toE164(phone));
-    res.json({ success: true });
+    check = await gst.verifyGSTIN(String(gstin).toUpperCase());
   } catch (e) {
-    providerFailure(res, e, 'Could not send the code. Please try again.');
+    if (e.code === 'NOT_CONFIGURED') return { status: 503, message: 'GST verification is not available right now. Please try again later.' };
+    return { status: 400, message: 'That GSTIN could not be verified.' };
   }
-});
-
-// POST /auth/:mode/verify-otp { phone, otp, name, company, gstin }
-router.post('/:mode(b2b|b2c)/verify-otp', async (req, res) => {
-  const { mode } = req.params;
-  const { phone, otp, name, company, gstin } = req.body || {};
-  if (!isValidPhone(phone)) return res.status(400).json({ success: false, message: 'A valid 10-digit mobile number is required' });
-  if (!isValidOtp(otp)) return res.status(400).json({ success: false, message: 'Incorrect or expired code.' }); // same message as a wrong code — no format oracle
-  if (!isOptionalBoundedString(name, { max: 100 })) return res.status(400).json({ success: false, message: 'name is too long' });
-  if (mode === 'b2b') {
-    if (!isOptionalBoundedString(company, { max: 200 })) return res.status(400).json({ success: false, message: 'company is too long' });
-    if (gstin !== undefined && gstin !== null && !isValidGstin(gstin)) return res.status(400).json({ success: false, message: 'gstin is not valid' });
+  if (!check || !/^active$/i.test(String(check.status || ''))) {
+    return { status: 400, message: 'That GSTIN is not active, so a business account cannot be opened with it.' };
   }
-
-  let ok;
-  try {
-    ok = await sms.checkOTP(toE164(phone), otp);
-  } catch (e) {
-    return providerFailure(res, e, 'Could not check the code. Please try again.');
-  }
-  if (!ok) return res.status(400).json({ success: false, message: 'Incorrect or expired code.' });
-
-  // Find existing customer by phone, else create.
-  const existingSnap = await col.customers().where('phone', '==', phone).limit(1).get();
-  let userDoc, userData;
-  if (!existingSnap.empty) {
-    userDoc = existingSnap.docs[0];
-    userData = userDoc.data();
-  } else {
-    // customerType decides the price tier (b2b = wholesale, see
-    // services/pricing.js), so it must not be the caller's choice. Posting to
-    // /auth/b2b/verify-otp with no GSTIN, or someone else's, used to create a
-    // wholesale account. A business account now needs a GSTIN this server has
-    // just verified as active with the GST provider; the result is stored so
-    // the office can see what was checked.
-    let gstCheck = null;
-    if (mode === 'b2b') {
-      if (!gstin) return res.status(400).json({ success: false, message: 'A business account needs a verified GSTIN.' });
-      try {
-        gstCheck = await gst.verifyGSTIN(String(gstin).toUpperCase());
-      } catch (e) {
-        if (e.code === 'NOT_CONFIGURED') return res.status(503).json({ success: false, message: 'GST verification is not available right now. Please try again later.' });
-        return res.status(400).json({ success: false, message: 'That GSTIN could not be verified.' });
-      }
-      if (!gstCheck || !/^active$/i.test(String(gstCheck.status || ''))) {
-        return res.status(400).json({ success: false, message: 'That GSTIN is not active, so a business account cannot be opened with it.' });
-      }
-    }
-    const id = uuid();
-    userData = {
-      name: name || 'Customer',
-      phone,
-      customerType: mode,
-      company: mode === 'b2b' ? (company || gstCheck.tradeName || null) : null,
-      gstin: mode === 'b2b' ? gstCheck.gstin || String(gstin).toUpperCase() : null,
-      gstVerified: mode === 'b2b'
-        ? { legalName: gstCheck.legalName || '', status: gstCheck.status, at: FieldValue.serverTimestamp() }
-        : null,
-      balance: 0,
-      tokenVersion: 0,
-      createdAt: FieldValue.serverTimestamp(),
-    };
-    await col.customers().doc(id).set(userData);
-    userDoc = { id };
-  }
-
-  const user = {
-    id: userDoc.id,
-    name: userData.name,
-    phone: userData.phone,
-    customerType: userData.customerType,
-    company: userData.company || null,
-    gstin: userData.gstin || null,
-  };
-  const tokens = await issueTokens({ id: userDoc.id, tokenVersion: tokenVersionOf(userData) });
-  res.json({ success: true, data: { user, ...tokens } });
-});
+  return { check };
+}
 
 function tokenVersionOf(data) {
   const v = Number(data && data.tokenVersion);
   return Number.isInteger(v) && v >= 0 ? v : 0;
 }
 
+// POST /auth/firebase { idToken, mode?: 'b2b'|'b2c', name?, company?, gstin? }
+// Signs in (or creates) the customer whose phone the token proves.
+router.post('/firebase', async (req, res) => {
+  const { idToken, mode = 'b2c', name, company, gstin, phone: claimedPhone } = req.body || {};
+  if (!isBoundedString(idToken, { min: 20, max: 4096 })) return res.status(400).json({ success: false, message: 'idToken is required' });
+  if (mode !== 'b2b' && mode !== 'b2c') return res.status(400).json({ success: false, message: 'mode must be b2b or b2c' });
+  if (!isOptionalBoundedString(name, { max: 100 })) return res.status(400).json({ success: false, message: 'name is too long' });
+  if (!isOptionalBoundedString(company, { max: 200 })) return res.status(400).json({ success: false, message: 'company is too long' });
+  if (gstin !== undefined && gstin !== null && !isValidGstin(gstin)) return res.status(400).json({ success: false, message: 'gstin is not valid' });
+
+  const who = await phoneIdentity(idToken);
+  if (who.error) return res.status(401).json({ success: false, code: who.error, message: REJECT_MESSAGE[who.error] });
+
+  // The client never names the account. If it sends a number anyway and it
+  // is not the verified one, that is either a bug or an impersonation
+  // attempt: refuse rather than guess, and record it.
+  if (claimedPhone !== undefined && claimedPhone !== null
+      && String(claimedPhone).replace(/\D/g, '').slice(-10) !== who.phone) {
+    await writeAuditLog({ adminId: 'customer-auth', action: 'phone_mismatch', target: `uid ${who.uid}` }).catch(() => {});
+    return res.status(403).json({ success: false, code: 'phone_mismatch', message: 'That number does not match the number you verified.' });
+  }
+
+  // A new business account needs a GSTIN verified here (price tier = b2b).
+  // The network call happens before the transaction; the transaction decides
+  // whether the account is new.
+  let gstCheck = null;
+  const existingBefore = await db.runTransaction((tx) => findCustomerId(tx, who.phone));
+  if (!existingBefore && mode === 'b2b') {
+    if (!gstin) return res.status(400).json({ success: false, message: 'A business account needs a verified GSTIN.' });
+    const g = await verifiedActiveGstin(gstin);
+    if (g.status) return res.status(g.status).json({ success: false, message: g.message });
+    gstCheck = g.check;
+  }
+
+  let result;
+  try {
+    result = await db.runTransaction(async (tx) => {
+      const idxRef = db.collection('customer_phones').doc(who.phone);
+      const found = await findCustomerId(tx, who.phone);
+      if (found) {
+        const ref = col.customers().doc(found.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists) throw Object.assign(new Error('linked customer record is missing'), { httpStatus: 409 });
+        const data = snap.data();
+        if (!found.indexed) tx.set(idxRef, { customerId: found.id, linkedAt: FieldValue.serverTimestamp() });
+        if (data.firebaseUid !== who.uid) tx.update(ref, { firebaseUid: who.uid, phoneVerifiedAt: FieldValue.serverTimestamp() });
+        return { id: found.id, data, created: false, relinked: !!data.firebaseUid && data.firebaseUid !== who.uid };
+      }
+      if (mode === 'b2b' && !gstCheck) throw Object.assign(new Error('Please try again.'), { httpStatus: 409 });
+      const id = uuid();
+      const data = {
+        name: name || 'Customer',
+        phone: who.phone,
+        firebaseUid: who.uid,
+        phoneVerifiedAt: FieldValue.serverTimestamp(),
+        customerType: mode,
+        company: mode === 'b2b' ? (company || gstCheck.tradeName || null) : null,
+        gstin: mode === 'b2b' ? (gstCheck.gstin || String(gstin).toUpperCase()) : null,
+        gstVerified: mode === 'b2b' ? { legalName: gstCheck.legalName || '', status: gstCheck.status, at: FieldValue.serverTimestamp() } : null,
+        balance: 0,
+        tokenVersion: 0,
+        createdAt: FieldValue.serverTimestamp(),
+      };
+      tx.set(col.customers().doc(id), data);
+      tx.set(idxRef, { customerId: id, linkedAt: FieldValue.serverTimestamp() });
+      return { id, data, created: true, relinked: false };
+    });
+  } catch (e) {
+    if (e.httpStatus) return res.status(e.httpStatus).json({ success: false, message: e.message });
+    console.error('customer sign-in failed', e.code || '', e.message);
+    return res.status(500).json({ success: false, message: 'Could not sign you in. Please try again.' });
+  }
+
+  // A different Firebase uid for a known phone means the old Firebase user
+  // was deleted and the number verified afresh. Firebase has already proved
+  // the number, so the account follows it; the change is recorded.
+  if (result.relinked) {
+    await writeAuditLog({ adminId: 'customer-auth', action: 'customer_firebase_uid_changed', target: result.id }).catch(() => {});
+  }
+
+  const d = result.data;
+  const user = {
+    id: result.id, name: d.name, phone: d.phone, customerType: d.customerType,
+    company: d.company || null, gstin: d.gstin || null,
+  };
+  const tokens = await issueTokens({ id: result.id, tokenVersion: tokenVersionOf(d) });
+  res.json({ success: true, data: { user, created: result.created, ...tokens } });
+});
+
 // POST /auth/refresh { refreshToken }
 // A refresh token is honoured only while its version matches the account's
-// tokenVersion. Before this, a refresh token was good for its full 30 days
-// with no way to cancel it: a stolen phone or leaked token could not be
-// signed out. /auth/logout bumps the version, which kills every refresh
+// tokenVersion; /auth/logout bumps the version, which kills every refresh
 // token issued so far (access tokens still expire within 15 minutes).
 router.post('/refresh', async (req, res) => {
   const { refreshToken } = req.body || {};

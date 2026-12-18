@@ -37,9 +37,27 @@ node -e "console.log(require('crypto').randomBytes(48).toString('hex'))" \
 # Provider credentials (repeat per key — names must match secretManager.js):
 printf '%s' "<rotated-gst-key>"    | gcloud secrets create gst-api-key       --data-file=- --project modern-dairy-pune
 printf '%s' "<rotated-gst-secret>" | gcloud secrets create gst-api-secret    --data-file=- --project modern-dairy-pune
-# ...and twilio-*, razorpay-*, whatsapp-*, gofrugal-*, uber-* as you enable them.
+# ...and razorpay-*, whatsapp-*, gofrugal-*, uber-* as you enable them.
 ```
 (The admin panel's "API keys" screen can also write these once the backend is up.)
+
+### 1b. Shared rate limits and admin sessions (no extra service needed)
+
+Sign-in, OTP, admin and write limits are counted in Firestore
+(`rate_limits/*`), so they hold across every Cloud Run instance; admin
+sessions live in `admin_sessions/*` and `admin_security/*`. Nothing to create
+— the collections appear on first use, and the rules deny every client access
+to them. `RATE_LIMIT_STORE` defaults to `firestore`; `memory` is refused when
+`NODE_ENV=production` (the deploy workflow sets that).
+
+Optional but recommended — let Firestore delete stale counters and sessions
+(correctness never depends on this; it only keeps the collections small):
+```
+gcloud firestore fields ttls update expireAt --collection-group=rate_limits    --enable-ttl --project modern-dairy-pune
+gcloud firestore fields ttls update expireAt --collection-group=admin_sessions --enable-ttl --project modern-dairy-pune
+```
+The per-instance general limiter (300 req / 15 min / IP) is a flood backstop
+only; bound it with `--max-instances` on the Cloud Run service.
 
 Grant the Cloud Run runtime service account access:
 ```

@@ -15,7 +15,7 @@ const router = require('express').Router();
 const { db, admin, writeAuditLog } = require('../services/firestore');
 const { getSecret } = require('../services/secretManager');
 const otp = require('../services/messageCentralClient');
-const { ADMIN_FIREBASE_UID } = require('../middleware/adminAuth');
+const { ADMIN_FIREBASE_UID, revokeEveryAdminSession } = require('../middleware/adminAuth');
 const { authLimiter, recoverySendLimiter } = require('../middleware/rateLimit');
 const { isValidOtp, parseRecoveryPhones, maskPhone, adminPasswordProblem } = require('../middleware/validate');
 
@@ -88,8 +88,10 @@ router.post('/reset', authLimiter, async (req, res) => {
     }
     await challengeRef().delete();
     await admin.auth().updateUser(ADMIN_FIREBASE_UID, { password: newPassword });
-    // Ends every existing admin session, including one a thief may be holding.
-    await admin.auth().revokeRefreshTokens(ADMIN_FIREBASE_UID);
+    // Ends every existing admin session, including one a thief may be
+    // holding: the website's Firebase sessions AND this service's own admin
+    // JWTs, which used to stay valid for up to 4 hours after a reset.
+    await revokeEveryAdminSession('admin_password_reset', 'recovery');
     await writeAuditLog({ adminId: 'recovery', action: 'admin_password_reset', target: `recovery number ${which + 1}` });
     res.json({ success: true });
   } catch (e) { sendError(res, e, 'Could not change the password. Please try again.'); }

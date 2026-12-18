@@ -275,10 +275,121 @@ reads only repo files, never customer data.
 
 ## Still open
 
-Unchanged from the table above: R1–R9. Additions:
+Unchanged from the table above: R1–R9. Additions (R1, R3, R10, R11, R12: see the third pass below):
 
 | # | Risk | Severity |
 |---|---|---|
 | R10 | Two simultaneous first sign-ins for one phone can create two backend customer records (no unique phone index). | Low — backend only |
 | R11 | The backend's own admin JWT (`/admin/login`) cannot be revoked before its 4 h expiry. The admin website uses Firebase sessions, which a password reset does revoke. | Low |
 | R12 | Rate limits are per Cloud Run instance (in-memory). Fine on one instance; needs a shared store before scaling out. | Low |
+
+---
+
+# Third pass — R1, R3, R11, R12
+
+Branch `security/modern-dairy-security-hardening`. Nothing deployed, no
+production system touched; every check below ran on this computer against
+the Firebase emulators (project `demo-modern-dairy`) or local stand-ins.
+
+## R1 — customer identity verified by Firebase (fixed; needs owner roll-out)
+
+**Was:** the SMS code was checked on the phone; Firestore and the backend
+trusted whatever phone number a client sent.
+**Now:**
+- App (`www/index.html`): when `app_config/security.phoneAuthEnabled` is on,
+  codes are sent and checked by Firebase Phone Auth (`window.mdPhoneAuth`).
+  An existing anonymous install is upgraded in place, keeping its uid and
+  data. Every order, driver request and account write runs under an identity
+  that is either anonymous or verified as **that** number (`identityFor`).
+  The local `9000000000 / 0000` shortcut cannot be reached in this mode.
+- Rules (`backend/firestore.rules`): a verified session can only write data
+  for its own number (`phoneMatchesAuth`); `verifiedPhone` on an order must
+  equal the token's number; verified owners can read/cancel their orders
+  from any device; `requirePhoneAuth` makes verification mandatory.
+  New server-only collections (`customer_phones`, `admin_sessions`,
+  `admin_security`, `rate_limits`, `admin_recovery`) are closed to all clients.
+- Backend (`backend/src/routes/auth.js`): the Twilio OTP routes and the
+  unverified `/b2b/register` are **removed**. `POST /auth/firebase` verifies the
+  ID token with firebase-admin (`checkRevoked`), takes the phone only from
+  the token, refuses non-phone sessions and phone mismatches, and links or
+  creates the customer in a transaction over a `customer_phones` unique index
+  (also closes R10). Customer JWTs now carry audience `md-customer`.
+- Roll-out, linking and rollback: `CUSTOMER_PHONE_AUTH.md`.
+
+**Not done / needs the owner:** Blaze plan + Phone provider + test number;
+release a build; flip the switches. Real SMS on a real phone: **NOT RUN**.
+The legacy Message Central path stays until Stage 3 is verified (documented).
+
+## R11 — admin sessions revocable (fixed and verified in emulator)
+
+Each `/admin/login` creates `admin_sessions/<random id>` (no password or token
+stored); the JWT carries only that id, audience `md-admin`. Every admin request
+checks the session (revoked, expired, revoke-all watermark, admin
+disabled/deleted) — and fails **closed** (503) if it cannot. Added
+`POST /admin/logout` and `POST /admin/sessions/revoke-all`; the
+password-recovery reset now revokes **every** admin session (backend JWTs
+and Firebase refresh tokens). A revoked session cannot come back: revocation
+is one-way and the watermark only increases. Login, failure, logout,
+revoke-all and rejected-session events go to `admin_audit` (usernames hashed).
+
+## R12 — shared rate limits (fixed; verified in emulator)
+
+`backend/src/services/sharedRateLimitStore.js`: an express-rate-limit store on
+Firestore transactions — an atomic increment with a window shared by every
+instance; keys SHA-256 hashed; one table of limits in `middleware/rateLimit.js`.
+Redis was not used: on Cloud Run it needs a paid Memorystore instance and a
+VPC connector, while Firestore is already there. If Firestore cannot be
+reached, the limiter logs once and keeps limiting **per instance** (never
+off, never blocking everyone); `RATE_LIMIT_STORE=memory` is refused in
+production. Keys come from the socket address (`trust proxy` = 1 hop) or the
+authenticated id — never from a header the client controls.
+Owner action: the Firestore TTL policy commands in `backend/DEPLOY.md` §1b.
+
+## R3 — Android release signing (pipeline fixed and verified locally; real key not yet in place)
+
+**Was:** customers installed `-debug` APKs signed with a key committed to this
+public repository — anyone could ship a look-alike "update".
+**Now:**
+- `.github/workflows/build-release.yml` (replaces `build-release-aab.yml`):
+  manual only, `contents: read`, `android-release` environment; refuses to
+  start without all four signing secrets; locked `npm ci`; production config
+  gate; keystore decoded to `$RUNNER_TEMP` with `umask 077` and always deleted;
+  builds signed APK **and** AAB; verifies them; no publishing.
+- `android/app/build.gradle`: release `debuggable false`; all four signing
+  values needed; `REQUIRE_RELEASE_SIGNING` makes a missing key a build
+  failure (never an unsigned artifact); `versionCode`/`versionName` from the
+  workflow, refusing versionCode ≤ 1.
+- `AndroidManifest.xml`: `usesCleartextTraffic="false"` stated explicitly.
+- `scripts/check-release-config.js`: fails on WebView debugging, dev server
+  URL, cleartext, mixed content, backups, extra exported components,
+  debug-signed release, dev API URL, or any committed keystore.
+- `scripts/verify-android-release.sh`: v2/v3 signature, exactly one signer,
+  not a debug certificate (by name and by the committed debug key's
+  fingerprint), matches the pinned `ANDROID_RELEASE_CERT_SHA256`, AAB signed
+  by the same certificate, not debuggable, cleartext/backup off, no
+  sensitive permission.
+- The debug workflow is renamed "debug — testing only" and its artifact
+  "DEBUG…not-for-customers".
+- `ANDROID_RELEASE.md`: key creation, backups, secrets, pinning, every
+  release, the one-time uninstall/reinstall from the debug build and why key
+  rotation was not used, Play App Signing.
+
+**Run here** (JDK 21, Android SDK 34 build-tools 34.0.0, a throwaway key that
+was deleted afterwards): `assembleRelease bundleRelease` built
+`versionCode 52000 / 5.20.0`; the verifier passed it (v2 signature, pinned
+certificate match, AAB same signer, not debuggable, cleartext/backup off).
+It **refused**: the debug-signed APK, an unsigned AAB, an AAB signed by a
+different key, a wrong pinned certificate, and a tampered APK. Gradle
+**refused** a required release build without signing values and one without
+a versionCode. Writing the verifier exposed a real bug in it (`… | grep -q`
+under `pipefail` can turn a found problem into a pass via SIGPIPE) — fixed and
+covered by a test.
+
+Release permissions: INTERNET, ACCESS_NETWORK_STATE, fine/coarse/background
+location + FOREGROUND_SERVICE(_LOCATION) + WAKE_LOCK (rider live tracking),
+POST_NOTIFICATIONS + c2dm RECEIVE (push), and the AndroidX-generated
+DYNAMIC_RECEIVER_NOT_EXPORTED permission. All accounted for; nothing
+removed. Background location will need a Play Console declaration.
+
+**Not done:** no release key exists in GitHub yet, so **no production-signed
+APK/AAB was produced**, and the workflow has not run on GitHub.

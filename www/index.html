@@ -23,12 +23,12 @@
      ═══════════════════════════════════════════════════════════ -->
 <meta http-equiv="Content-Security-Policy" content="
   default-src 'self';
-  script-src 'self' 'unsafe-inline' https://www.gstatic.com https://checkout.razorpay.com https://*.razorpay.com;
+  script-src 'self' 'unsafe-inline' https://www.gstatic.com https://checkout.razorpay.com https://*.razorpay.com https://www.google.com https://www.recaptcha.net https://apis.google.com;
   style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
   font-src 'self' data: https://fonts.gstatic.com;
   img-src 'self' data: blob: https://res.cloudinary.com https://*.googleapis.com https://*.razorpay.com https://tiles.openfreemap.org;
-  connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://cpaas.messagecentral.com https://api.sandbox.co.in https://*.razorpay.com https://fonts.googleapis.com https://fonts.gstatic.com https://api.bigdatacloud.net https://nominatim.openstreetmap.org https://tiles.openfreemap.org;
-  frame-src https://*.razorpay.com https://modern-dairy-pune.firebaseapp.com;
+  connect-src 'self' https://firestore.googleapis.com https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.googleapis.com https://cpaas.messagecentral.com https://api.sandbox.co.in https://*.razorpay.com https://fonts.googleapis.com https://fonts.gstatic.com https://api.bigdatacloud.net https://nominatim.openstreetmap.org https://tiles.openfreemap.org https://www.google.com https://recaptchaenterprise.googleapis.com;
+  frame-src https://*.razorpay.com https://modern-dairy-pune.firebaseapp.com https://www.google.com https://recaptcha.google.com https://www.recaptcha.net;
   media-src 'self';
   object-src 'none';
   base-uri 'self';
@@ -560,6 +560,8 @@ svg{display:block;flex-shrink:0;}
 </style>
 </head>
 <body>
+<!-- Invisible reCAPTCHA for Firebase phone verification (see mdPhoneAuth). -->
+<div id="md-recaptcha" aria-hidden="true"></div>
 <div id="app"></div>
 <div class="toast" id="toast"></div>
 <div class="sheet-bg" id="sheet-bg" onclick="closeSheet()"></div>
@@ -709,7 +711,8 @@ if (firebaseConfig.apiKey === "PASTE_API_KEY") {
    itself keeps reading from, unchanged). Firestore rules only allow
    create here — never read/update/delete — see backend/firestore.rules. ── */
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
-import { getAuth, signInAnonymously } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
+import { getAuth, signInAnonymously, signOut, RecaptchaVerifier, linkWithPhoneNumber, signInWithPhoneNumber,
+         PhoneAuthProvider, signInWithCredential } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
 import { getFirestore, collection, addDoc, doc, getDoc, getDocs, updateDoc, setDoc, onSnapshot, serverTimestamp, query, where, limit } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 const mirrorConfig = {
@@ -734,14 +737,109 @@ async function ensureSignedIn() {
   return mirrorAuth.currentUser;
 }
 
-function buildOrderDoc(order, uid) {
+/* ── Verified phone identity (Firebase Phone Authentication) ──────────────
+   When the office turns it on (app_config/security.phoneAuthEnabled), the
+   sign-in code is checked by Firebase instead of on this phone. Firebase
+   then puts the verified number into this session's ID token, and the
+   Firestore rules hold every order, account and driver request to that
+   number (see phoneMatchesAuth in backend/firestore.rules).
+
+   The anonymous session this install already has is UPGRADED in place
+   (linkWithPhoneNumber), so its uid — and every order and account it
+   created — stays the same. If the number is already verified on another
+   install, this install signs in as that number instead; orders carrying
+   verifiedPhone stay reachable from either. See CUSTOMER_PHONE_AUTH.md. */
+let phoneAuthFlag = null;   // Promise<boolean>, fetched once per launch
+let phoneConfirmation = null;
+let phoneVerifier = null;
+const asE164 = (phone10) => '+91' + String(phone10 || '');
+
+function verifiedPhoneOf(user) {
+  const p = user && user.phoneNumber;
+  return typeof p === 'string' && /^\+91[6-9]\d{9}$/.test(p) ? p : null;
+}
+
+// A session verified as one number must never write as another (the rules
+// refuse it). If the person signed in on this device is a different number
+// — e.g. the phone-auth switch was turned back off and someone else signed
+// in with the older code check — start a fresh anonymous session for them.
+async function identityFor(phone10) {
+  const user = await ensureSignedIn();
+  const v = verifiedPhoneOf(user);
+  if (v && phone10 && v !== asE164(phone10)) {
+    await signOut(mirrorAuth);
+    await signInAnonymously(mirrorAuth);
+    return mirrorAuth.currentUser;
+  }
+  return user;
+}
+
+window.mdPhoneAuth = {
+  // Is Firebase phone verification switched on for this app? A failed
+  // lookup is retried on the next call rather than cached.
+  enabled() {
+    if (!phoneAuthFlag) {
+      phoneAuthFlag = getDoc(doc(mirrorDb, 'app_config', 'security'))
+        .then(s => s.exists() && s.data().phoneAuthEnabled === true)
+        .catch(e => { phoneAuthFlag = null; console.warn('Could not read the sign-in setting:', e); return false; });
+    }
+    return phoneAuthFlag;
+  },
+  // Texts a code to +91<phone10> through Firebase.
+  async send(phone10) {
+    const user = await ensureSignedIn();
+    if (!phoneVerifier) {
+      phoneVerifier = new RecaptchaVerifier(mirrorAuth, 'md-recaptcha', { size: 'invisible' });
+    }
+    const target = asE164(phone10);
+    phoneConfirmation = null;
+    try {
+      phoneConfirmation = user.isAnonymous
+        ? await linkWithPhoneNumber(user, target, phoneVerifier)
+        : await signInWithPhoneNumber(mirrorAuth, target, phoneVerifier);
+    } catch (e) {
+      // A used reCAPTCHA token cannot be reused; start clean next time.
+      try { phoneVerifier.clear(); } catch (_) {}
+      phoneVerifier = null;
+      throw e;
+    }
+  },
+  // Checks the code. Resolves to the verified "+91…" number.
+  async confirm(code) {
+    if (!phoneConfirmation) throw Object.assign(new Error('Request a code first.'), { code: 'md/no-code' });
+    let cred;
+    try {
+      cred = await phoneConfirmation.confirm(code);
+    } catch (e) {
+      if (e && e.code === 'auth/credential-already-in-use') {
+        // This number is already verified on another install: sign in as it.
+        const c = PhoneAuthProvider.credentialFromError(e);
+        if (!c) throw e;
+        cred = await signInWithCredential(mirrorAuth, c);
+      } else {
+        throw e;
+      }
+    }
+    phoneConfirmation = null;
+    return verifiedPhoneOf(cred.user);
+  },
+  verifiedPhone: () => verifiedPhoneOf(mirrorAuth.currentUser),
+  // For the backend (POST /auth/firebase) once it is deployed.
+  idToken: () => mirrorAuth.currentUser ? mirrorAuth.currentUser.getIdToken() : Promise.resolve(null),
+};
+
+function buildOrderDoc(order, user) {
+  const verified = verifiedPhoneOf(user);
   return {
     orderNo: order.orderNo, items: order.items, subtotal: order.subtotal,
     gst: order.gst, delivery: order.delivery, platform: order.platform ?? 0, total: order.total,
     payment: order.payment, customerType: order.customerType,
     company: order.company || null, gstin: order.gstin || null,
     name: order.name || null, phone: order.phone || null, address: order.address || null,
-    status: 'placed', createdByUid: uid,
+    // Only ever this session's own verified number (the rules check it), so
+    // the order can be reached again after verifying on another device.
+    ...(verified && order.phone && verified === asE164(order.phone) ? { verifiedPhone: verified } : {}),
+    status: 'placed', createdByUid: user.uid,
   };
 }
 
@@ -760,8 +858,8 @@ function toFirestoreValue(v) {
   if (typeof v === 'object') return { mapValue: { fields: Object.fromEntries(Object.entries(v).map(([k, val]) => [k, toFirestoreValue(val)])) } };
   return { stringValue: String(v) };
 }
-async function mirrorOrderViaRest(order, uid, idToken) {
-  const fields = toFirestoreValue({ ...buildOrderDoc(order, uid), placedAt: new Date().toISOString() }).mapValue.fields;
+async function mirrorOrderViaRest(order, user, idToken) {
+  const fields = toFirestoreValue({ ...buildOrderDoc(order, user), placedAt: new Date().toISOString() }).mapValue.fields;
   const res = await fetch('https://firestore.googleapis.com/v1/projects/modern-dairy-pune/databases/(default)/documents/orders', {
     method: 'POST',
     headers: { Authorization: `Bearer ${idToken}`, 'Content-Type': 'application/json' },
@@ -777,15 +875,15 @@ async function mirrorOrderViaRest(order, uid, idToken) {
 // sync and self-cancel — no query/read-list permission needed for that.
 window.mirrorOrderToFirestore = async function(order) {
   try {
-    const user = await ensureSignedIn();
-    const ref = await addDoc(collection(mirrorDb, 'orders'), { ...buildOrderDoc(order, user.uid), placedAt: serverTimestamp() });
+    const user = await identityFor(order.phone);
+    const ref = await addDoc(collection(mirrorDb, 'orders'), { ...buildOrderDoc(order, user), placedAt: serverTimestamp() });
     return ref.id;
   } catch (e) {
     console.warn('Firestore SDK write failed, falling back to plain REST:', e);
     try {
-      const user = await ensureSignedIn();
+      const user = await identityFor(order.phone);
       const token = await user.getIdToken();
-      return await mirrorOrderViaRest(order, user.uid, token);
+      return await mirrorOrderViaRest(order, user, token);
     } catch (e2) {
       console.warn('Could not mirror order to Firestore at all (admin website will not see this one):', e2);
       return null;
@@ -875,7 +973,7 @@ window.cancelOrderInFirestore = async function(firestoreId) {
    Create-only from here; the office moves it open → assigned → done in the
    admin website, and the customer may withdraw it while it is still open. */
 window.createDriverRequest = async function(req) {
-  const user = await ensureSignedIn();
+  const user = await identityFor(req.phone);
   const ref = await addDoc(collection(mirrorDb, 'driver_requests'), {
     reason: req.reason, note: req.note || null,
     company: req.company || null, name: req.name || null, phone: req.phone,
@@ -910,7 +1008,7 @@ const ACCOUNT_SYNC_FIELDS = ['name', 'company', 'gstin', 'address', 'lat', 'lng'
 window.syncCustomerAccount = async function(profile) {
   const phone = String(profile.phone || '');
   if (!/^[6-9]\d{9}$/.test(phone)) return null;
-  const user = await ensureSignedIn();
+  const user = await identityFor(phone);
   const data = { phone, type: profile.type === 'b2b' ? 'b2b' : 'b2c', bankVerified: !!profile.bankVerified };
   for (const k of ACCOUNT_SYNC_FIELDS) data[k] = profile[k] ?? null;
   const ref = doc(mirrorDb, 'customer_accounts', `${user.uid}_${phone}`);
@@ -1374,6 +1472,32 @@ async function otpApi(path, params, opts = {}) {
   }
   return data;
 }
+/* Firebase Phone Authentication (R1). When the office switches it on
+   (app_config/security.phoneAuthEnabled), the code is sent and checked by
+   Firebase, which then vouches for the number to the Firestore rules — the
+   phone itself is no longer the judge of whether the code was right. In this
+   mode the local test shortcut below is unreachable: demo sign-ins must use a
+   test number configured in the Firebase console. See CUSTOMER_PHONE_AUTH.md. */
+let OTP_VIA_FIREBASE = false;
+async function firebaseOtpOn(){
+  try { return !!(window.mdPhoneAuth && await window.mdPhoneAuth.enabled()); }
+  catch (_) { return false; }
+}
+function firebaseOtpMessage(e){
+  const c = (e && e.code) || '';
+  return c === 'auth/invalid-verification-code' ? 'Incorrect or expired code.'
+       : c === 'auth/code-expired' ? 'That code expired. Request a new one.'
+       : c === 'auth/too-many-requests' || c === 'auth/quota-exceeded' ? 'Too many attempts. Please try again later.'
+       : c === 'auth/invalid-phone-number' ? 'That number is not valid.'
+       : c === 'auth/network-request-failed' ? 'No connection. Check your internet and try again.'
+       : c === 'md/no-code' ? 'No code was requested for this session — tap Resend and try again.'
+       : 'Could not verify the number right now. Please try again shortly.';
+}
+// The "Testing mode — the code is 0000" hint, only where that shortcut works.
+function otpBypassShown(phone){
+  return !OTP_VIA_FIREBASE && OTP_TEST_BYPASS_ALLOWED && (OTP_TESTING_MODE || phone === TEST_PHONE);
+}
+
 async function otpSend(identifier) {
   const mobileNumber = String(identifier).replace(/^91/, '');
   // Per-number send throttle: without this the app is a free SMS-bombing
@@ -1382,6 +1506,16 @@ async function otpSend(identifier) {
   const blocked = throttleCheck('otpSend', mobileNumber);
   if (blocked) throw new Error(blocked);
   throttleFail('otpSend', mobileNumber); // every send counts, success or not
+
+  OTP_VIA_FIREBASE = await firebaseOtpOn();
+  if (OTP_VIA_FIREBASE) {
+    OTP_LENGTH = 6; // Firebase codes are 6 digits
+    try { await window.mdPhoneAuth.send(mobileNumber); }
+    catch (e) { throw new Error(firebaseOtpMessage(e)); }
+    OTP_VERIFICATION_ID = 'firebase:' + mobileNumber;
+    return { responseCode: 200, message: 'SUCCESS' };
+  }
+  OTP_LENGTH = 4; // Message Central and the demo shortcut are 4 digits
 
   // Test/demo shortcut — only ever reachable in a build with no real OTP
   // credential (see OTP_TEST_BYPASS_ALLOWED). In a production build this
@@ -1403,6 +1537,18 @@ function otpVerify(otp) {
   // number, so it survives the number being changed mid-flow.
   const blocked = throttleCheck('otpVerify', String(OTP_VERIFICATION_ID || 'none'));
   if (blocked) return Promise.reject(new Error(blocked));
+
+  if (String(OTP_VERIFICATION_ID || '').startsWith('firebase:')) {
+    const vid = String(OTP_VERIFICATION_ID);
+    const expected = '+91' + vid.slice('firebase:'.length);
+    return window.mdPhoneAuth.confirm(String(otp))
+      .then(verified => {
+        if (verified !== expected) throw Object.assign(new Error('mismatch'), { code: 'md/mismatch' });
+        throttleReset('otpVerify', vid);
+        return { responseCode: 200 };
+      })
+      .catch(e => { throttleFail('otpVerify', vid); throw new Error(firebaseOtpMessage(e)); });
+  }
 
   if (OTP_VERIFICATION_ID === 'test') {
     if (OTP_TEST_BYPASS_ALLOWED && timingSafeEqual(otp, TEST_OTP)) {
@@ -2146,7 +2292,7 @@ function forgotOtpForm(){
     <div class="t-md muted mb-16">Sent to +91 ${esc(RESET.phone)}</div>
     <input class="input mb-4" id="f-reset-otp" type="tel" inputmode="numeric" maxlength="${OTP_LENGTH}" placeholder="${'•'.repeat(OTP_LENGTH)}"
            style="text-align:center;font-size:22px;font-weight:700;letter-spacing:.5em;height:56px;">
-    <div class="hint mb-16" id="h-reset-otp">${OTP_TEST_BYPASS_ALLOWED && (OTP_TESTING_MODE || RESET.phone===TEST_PHONE) ? `Testing mode — the code is <b>${esc(TEST_OTP)}</b>.` : 'Enter the code sent by SMS.'}</div>
+    <div class="hint mb-16" id="h-reset-otp">${otpBypassShown(RESET.phone) ? `Testing mode — the code is <b>${esc(TEST_OTP)}</b>.` : 'Enter the code sent by SMS.'}</div>
     <button class="btn" id="btn-reset-verify" onclick="doForgotVerify()">Verify</button>`;
 }
 async function doForgotVerify(){
@@ -2196,13 +2342,15 @@ function passwordField(){
       <input class="input" id="f-password2" type="password" placeholder="Re-enter your password" autocomplete="off">
       <div class="hint" id="h-password2">Only needed the first time — skip this if you already have a password.</div></div>`;
 }
-const OTP_LENGTH = (OTP_READY || OTP_TESTING_MODE) ? 4 : 6; // Message Central and the demo bypass are both 4-digit; Firebase/legacy-API fallback stays 6
+// Message Central and the demo bypass are 4-digit; Firebase phone auth is 6.
+// otpSend() sets it for the code that was actually sent.
+let OTP_LENGTH = (OTP_READY || OTP_TESTING_MODE) ? 4 : 6;
 function otpForm(){
   return `<div class="t-lg mb-4">Enter the ${OTP_LENGTH}-digit code</div>
     <div class="t-md muted mb-16">Sent to +91 ${esc(LOGIN.phone)} · <button class="t-md" style="color:var(--brand);font-weight:600;" onclick="LOGIN.step='${(LOGIN.mode==='b2b'&&LOGIN.authMode==='signup')?'contact':'entry'}';paint()">Change</button></div>
     <input class="input mb-4" id="f-otp" type="tel" inputmode="numeric" maxlength="${OTP_LENGTH}" placeholder="${'•'.repeat(OTP_LENGTH)}"
            style="text-align:center;font-size:22px;font-weight:700;letter-spacing:.5em;height:56px;">
-    <div class="hint mb-16" id="h-otp">${OTP_TEST_BYPASS_ALLOWED && (OTP_TESTING_MODE || LOGIN.phone===TEST_PHONE) ? `Testing mode — the code is <b>${esc(TEST_OTP)}</b>.` : (OTP_READY||FB) ? 'Enter the code sent by SMS.' : 'Demo mode — the code is <b>123456</b>.'}</div>
+    <div class="hint mb-16" id="h-otp">${otpBypassShown(LOGIN.phone) ? `Testing mode — the code is <b>${esc(TEST_OTP)}</b>.` : (OTP_READY||FB) ? 'Enter the code sent by SMS.' : 'Demo mode — the code is <b>123456</b>.'}</div>
     <button class="btn" id="btn-verify" onclick="doVerifyOTP()">Verify and continue</button>
     <button class="btn btn-quiet mt-8" id="btn-resend" onclick="doResend()">Resend code</button>`;
 }

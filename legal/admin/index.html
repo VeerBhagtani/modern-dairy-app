@@ -953,7 +953,9 @@ function openModal(id){
       <b>⚠ Price mismatch detected</b> — this order's price doesn't match the current catalogue. Verify before fulfilling.<br>${esc(o.priceMismatchDetail||'')}
     </div>` : ''}
     <div class="row"><span class="muted">Customer</span><span>${esc(o.name||'—')}${o.company?` (${esc(o.company)})`:''}</span></div>
-    <div class="row"><span class="muted">Phone</span><span>${esc(o.phone||'—')}</span></div>
+    <div class="row"><span class="muted">Phone</span><span>${esc(o.phone||'—')}${o.phone ? (o.verifiedPhone === '+91' + o.phone
+      ? ' <span style="color:var(--good,#1a7f37);font-weight:600;" title="Number confirmed by Firebase SMS verification">· verified</span>'
+      : ' <span class="muted" title="Placed before phone verification was switched on; the number was not confirmed">· not verified</span>') : ''}</span></div>
     ${o.gstin?`<div class="row"><span class="muted">GSTIN</span><span>${esc(o.gstin)}</span></div>`:''}
     ${o.address?`<div class="row" style="align-items:flex-start;"><span class="muted">Deliver to</span><span style="text-align:right;max-width:70%;">${esc(o.address)}</span></div>`:''}
     <div style="border-top:1px solid var(--line);margin:10px 0;padding-top:10px;">

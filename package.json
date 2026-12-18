@@ -8,8 +8,9 @@
     "open:android": "cap open android",
     "check:secrets": "node scripts/check-no-secrets.js",
     "inject:secrets": "node scripts/inject-secrets.js",
-    "test:security": "node tests/frontend-security.test.mjs && node tests/backend-security.test.mjs && node tests/admin-recovery.test.mjs && node tests/security-hardening-2026-12.test.mjs && node tests/security-pass2-2026-12.test.mjs",
+    "test:security": "node tests/frontend-security.test.mjs && node tests/backend-security.test.mjs && node tests/admin-recovery.test.mjs && node tests/security-hardening-2026-12.test.mjs && node tests/security-pass2-2026-12.test.mjs && node tests/phone-auth-r1.test.mjs && node tests/release-and-limits.test.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-modern-dairy \"node tests/firestore-rules.emulator.mjs\"",
+    "test:emulators": "firebase emulators:exec --only firestore,auth --project demo-modern-dairy \"node tests/firestore-rules.emulator.mjs && node tests/backend-auth.emulator.mjs\"",
     "test:bills": "node tests/bills-print.test.mjs && node tests/gofrugal.test.mjs",
     "test:app": "node tests/cancel-visibility.test.mjs"
   },

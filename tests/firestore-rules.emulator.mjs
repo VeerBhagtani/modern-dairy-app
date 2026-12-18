@@ -16,14 +16,26 @@ const ok = (c, m) => { c ? pass++ : fail++; console.log((c ? '  PASS  ' : '  FAI
 
 // The emulator accepts unsigned ID tokens; "owner" bypasses rules (seeding).
 const b64 = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
-function token(uid) {
+function token(uid, phone) {
   const now = Math.floor(Date.now() / 1000);
+  // A phone-verified session (Firebase Phone Auth) carries phone_number;
+  // an anonymous one does not.
+  const extra = phone
+    ? { phone_number: phone, firebase: { sign_in_provider: 'phone', identities: { phone: [phone] } } }
+    : { firebase: { sign_in_provider: 'anonymous', identities: {} } };
   return `${b64({ alg: 'none', typ: 'JWT' })}.${b64({
     sub: uid, user_id: uid, aud: PROJECT, iss: `https://securetoken.google.com/${PROJECT}`,
-    iat: now, exp: now + 3600, auth_time: now, firebase: { sign_in_provider: 'anonymous', identities: {} },
+    iat: now, exp: now + 3600, auth_time: now, ...extra,
   })}.`;
 }
-const AS = { owner: 'owner', admin: token(ADMIN_UID), alice: token('alice-uid'), bob: token('bob-uid'), anon: null };
+const AS = {
+  owner: 'owner', admin: token(ADMIN_UID), alice: token('alice-uid'), bob: token('bob-uid'), anon: null,
+  // Alice after verifying her number (same uid: the anonymous account is
+  // upgraded in place), and Alice on a second phone (a different uid).
+  aliceV: token('alice-uid', '+919876543210'), aliceV2: token('alice-2nd-device', '+919876543210'),
+  // The demo/test number, signed in through a Firebase test-number entry.
+  demoV: token('demo-uid', '+919000000000'),
+};
 
 function val(v) {
   if (v === null || v === undefined) return { nullValue: null };
@@ -163,6 +175,55 @@ async function main() {
   ok(allowed(await write('alice', 'device_tokens/tok-a', { token: 'tok-a', audience: 'b2c', uid: 'alice-uid' })), 'a device registers its own push token');
   ok(denied(await write('bob', 'device_tokens/tok-a', { token: 'tok-a', audience: 'b2b', uid: 'bob-uid' })), 'cannot take over another device\'s token');
   ok(denied(await get('alice', 'device_tokens/tok-a')), 'push tokens are not readable by customers');
+
+  console.log('— R1: verified phone identity');
+  ok(allowed(await newOrder('aliceV', 'alice-uid', { verifiedPhone: '+919876543210' })), 'a phone-verified customer orders under their own number');
+  ok(denied(await newOrder('aliceV', 'alice-uid', { phone: '9876543211' })), 'a phone-verified customer cannot order as another number');
+  ok(denied(await newOrder('aliceV', 'alice-uid', { verifiedPhone: '+919876543211' })), 'verifiedPhone must be the verified number');
+  ok(denied(await newOrder('alice', 'alice-uid', { verifiedPhone: '+919876543210' })), 'an anonymous session cannot claim a verified phone');
+  ok(denied(await newOrder('demoV', 'demo-uid', { phone: '9876543210' })), 'the demo/test number cannot place orders as a real customer');
+  ok(allowed(await newOrder('demoV', 'demo-uid', { phone: '9000000000', verifiedPhone: '+919000000000' })), 'the demo number orders only as itself');
+  await write('owner', 'orders/v-order', { ...order('alice-uid'), verifiedPhone: '+919876543210', placedAt: 'x' });
+  ok(allowed(await get('aliceV2', 'orders/v-order')), 'the same verified number on another device can read its order');
+  ok(allowed(await write('aliceV2', 'orders/v-order', { status: 'cancelled' }, { mask: ['status'] })), '…and cancel it while cancellable');
+  ok(denied(await get('demoV', 'orders/v-order')), 'a different verified number cannot read it');
+  ok(denied(await get('aliceV2', 'orders/alice-order')), 'orders placed before verification stay with the device that placed them');
+  ok(allowed(await write('aliceV', 'customer_accounts/alice-uid_9876543210', { phone: '9876543210', type: 'b2c', name: 'Alice V', bankVerified: false })),
+    'a verified customer updates their own account (created before verification)');
+  ok(denied(await write('aliceV2', 'customer_accounts/alice-2nd-device_9876543211', { phone: '9876543211', type: 'b2c', bankVerified: false }, { mustExist: false })),
+    'a verified customer cannot create an account for another number');
+  const rfd = (uid, phone) => ({ reason: 'other', phone, customerType: 'b2c', status: 'open', createdByUid: uid });
+  ok(denied(await write('aliceV', 'driver_requests/r-v1', rfd('alice-uid', '9876543211'), { serverTime: ['createdAt'], mustExist: false })),
+    'a verified customer cannot request a driver as another number');
+  ok(allowed(await write('aliceV', 'driver_requests/r-v2', rfd('alice-uid', '9876543210'), { serverTime: ['createdAt'], mustExist: false })),
+    '…but can as themselves');
+
+  console.log('— R1: enforcement switch (app_config/security.requirePhoneAuth)');
+  ok(denied(await write('alice', 'app_config/security', { requirePhoneAuth: false })), 'customers cannot touch the switch');
+  ok(allowed(await newOrder('alice', 'alice-uid')), 'switch off: older app builds (anonymous) still order');
+  await write('owner', 'app_config/security', { requirePhoneAuth: true });
+  ok(denied(await newOrder('alice', 'alice-uid')), 'switch on: an anonymous session can no longer order');
+  ok(denied(await write('alice', 'customer_accounts/alice-uid_9876543210', { phone: '9876543210', type: 'b2c', name: 'Alice A', bankVerified: false })),
+    'switch on: an anonymous session can no longer write an account');
+  ok(denied(await write('alice', 'driver_requests/r-a1', rfd('alice-uid', '9876543210'), { serverTime: ['createdAt'], mustExist: false })),
+    'switch on: an anonymous session can no longer request a driver');
+  ok(allowed(await newOrder('aliceV', 'alice-uid', { verifiedPhone: '+919876543210' })), 'switch on: a verified customer still orders');
+  ok(allowed(await get('alice', 'orders/alice-order')), 'switch on: existing customers can still read their past orders');
+  ok(allowed(await get('anon', 'products/p1')), 'switch on: the catalogue stays public');
+  ok(allowed(await write('admin', 'app_config/security', { requirePhoneAuth: false })), 'the admin can turn the switch back off');
+
+  console.log('— server-only collections (R1/R11/R12)');
+  await write('owner', 'admin_sessions/s1', { adminId: 'a', revokedAt: 123 });
+  await write('owner', 'rate_limits/k1', { count: 5 });
+  await write('owner', 'customer_phones/9876543210', { customerId: 'c1' });
+  for (const p of ['admin_sessions/s1', 'admin_security/_global', 'rate_limits/k1', 'customer_phones/9876543210', 'admin_recovery/challenge']) {
+    ok(denied(await get('admin', p)), `even the admin website cannot read ${p.split('/')[0]}`);
+  }
+  ok(denied(await write('admin', 'admin_sessions/s1', { adminId: 'a', revokedAt: null })), 'a stolen admin browser session cannot un-revoke a backend session');
+  ok(denied(await write('admin', 'admin_security/_global', { notBefore: 0 })), '…or roll back "sign out everywhere"');
+  ok(denied(await write('admin', 'rate_limits/k1', { count: 0 })), '…or reset a rate-limit counter');
+  ok(denied(await write('admin', 'customer_phones/9876543210', { customerId: 'attacker' })), '…or relink a customer\'s phone');
+  ok(denied(await write('aliceV', 'customer_phones/9876543210', { customerId: 'c1' })), 'customers cannot touch the phone index');
 
   console.log('\nFIRESTORE RULES (emulator): ' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);

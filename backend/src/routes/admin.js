@@ -1,8 +1,9 @@
 const router = require('express').Router();
 const { col, db, FieldValue } = require('../services/firestore');
 const { writeAuditLog } = require('../services/firestore');
-const { requireAdmin, verifyAdminLogin, issueAdminToken } = require('../middleware/adminAuth');
-const { adminLoginLimiter, writeLimiter, generalLimiter } = require('../middleware/rateLimit');
+const { requireAdmin, verifyAdminLogin, issueAdminToken, logoutCurrent, revokeAllForCurrent } = require('../middleware/adminAuth');
+const { adminLoginLimiter, writeLimiter, adminApiLimiter } = require('../middleware/rateLimit');
+const crypto = require('crypto');
 const { isBoundedString, isValidId, pickAllowed, hasForbiddenKeys } = require('../middleware/validate');
 const secretManager = require('../services/secretManager');
 const goFrugalClient = require('../services/goFrugalClient');
@@ -15,13 +16,43 @@ router.post('/login', adminLoginLimiter, async (req, res) => {
     return res.status(400).json({ success: false, message: 'Incorrect username or password' }); // same message as a real mismatch — no format oracle
   }
   const admin = await verifyAdminLogin(username, password);
-  if (!admin) return res.status(401).json({ success: false, message: 'Incorrect username or password' });
+  if (!admin) {
+    // The attempted username is hashed: people sometimes type their password
+    // into the username box, and that must not land in a log in clear.
+    const who = 'u:' + crypto.createHash('sha256').update(String(username)).digest('hex').slice(0, 12);
+    await writeAuditLog({ adminId: who, action: 'admin_login_failed', target: null }).catch(() => {});
+    return res.status(401).json({ success: false, message: 'Incorrect username or password' });
+  }
   const token = await issueAdminToken(admin.id);
+  await writeAuditLog({ adminId: admin.id, action: 'admin_login', target: null }).catch(() => {});
   res.json({ success: true, data: { token } });
 });
 
 router.use(requireAdmin());
-router.use(generalLimiter);
+router.use(adminApiLimiter);
+
+// POST /admin/logout — ends this session now (not in up to 4 hours).
+router.post('/logout', async (req, res) => {
+  try {
+    await logoutCurrent(req);
+    res.json({ success: true });
+  } catch (e) {
+    console.error('admin logout failed', e.message);
+    res.status(500).json({ success: false, message: 'Could not sign out. Please try again.' });
+  }
+});
+
+// POST /admin/sessions/revoke-all — "sign out everywhere", for a suspected
+// compromise. Ends every session of this admin, including the caller's.
+router.post('/sessions/revoke-all', writeLimiter, async (req, res) => {
+  try {
+    await revokeAllForCurrent(req, 'requested_by_admin');
+    res.json({ success: true });
+  } catch (e) {
+    console.error('admin revoke-all failed', e.message);
+    res.status(500).json({ success: false, message: 'Could not end the sessions. Please try again.' });
+  }
+});
 
 // GET /admin/secrets/status — {alias: 'configured'|'missing'} for every known integration.
 router.get('/secrets/status', async (req, res) => {

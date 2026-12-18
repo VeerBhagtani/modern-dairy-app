@@ -1,14 +1,22 @@
 apply plugin: 'com.android.application'
 
-// Release signing reads from environment variables (set locally, or from
-// GitHub Secrets in CI) — never hardcoded here. If unset, release builds
-// simply come out unsigned rather than failing, so debug-only workflows
-// are unaffected.
+// Release signing reads from environment variables (set by the "Build
+// Signed Release" workflow from GitHub Actions secrets) — never hardcoded
+// here, and the keystore is never in the repo. See ANDROID_RELEASE.md.
 def releaseKeystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
 def releaseKeystorePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
 def releaseKeyAlias = System.getenv("ANDROID_KEY_ALIAS")
 def releaseKeyPassword = System.getenv("ANDROID_KEY_PASSWORD")
-def hasReleaseSigning = releaseKeystorePath != null
+def hasReleaseSigning = [releaseKeystorePath, releaseKeystorePassword, releaseKeyAlias, releaseKeyPassword]
+        .every { it != null && !it.isEmpty() }
+// The release workflow sets REQUIRE_RELEASE_SIGNING=true: a release build
+// without the full signing configuration then FAILS instead of quietly
+// producing an unsigned artifact that someone might sign with a debug key.
+def requireReleaseSigning = System.getenv("REQUIRE_RELEASE_SIGNING") == "true"
+// Versions come from the release workflow inputs. Every release must carry a
+// higher versionCode than the last, or Android refuses it as an update.
+def appVersionCode = (System.getenv("VERSION_CODE") ?: "1") as Integer
+def appVersionName = System.getenv("VERSION_NAME") ?: "1.0"
 
 android {
     namespace "in.moderndairy.app"
@@ -17,8 +25,8 @@ android {
         applicationId "in.moderndairy.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 1
-        versionName "1.0"
+        versionCode appVersionCode
+        versionName appVersionName
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
@@ -53,6 +61,13 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
+            // Explicit, so no merged library or later edit can flip it on:
+            // a debuggable app lets anyone with USB access attach a debugger
+            // and read its memory, tokens included.
+            debuggable false
+            jniDebuggable false
+            // R8 is left off: it is untested with this app's Capacitor
+            // plugins, and the shipped code is web assets it does not touch.
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
             if (hasReleaseSigning) {
@@ -89,4 +104,16 @@ try {
     }
 } catch(Exception e) {
     logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}
+
+// Refuse to produce a release artifact that is unsigned (or would fall back
+// to anything but the private release key) when the workflow requires it.
+gradle.taskGraph.whenReady { graph ->
+    def wantsRelease = graph.allTasks.any { it.project == project && it.name.toLowerCase().contains('release') }
+    if (wantsRelease && requireReleaseSigning && !hasReleaseSigning) {
+        throw new GradleException("Release signing is required but ANDROID_KEYSTORE_PATH / ANDROID_KEYSTORE_PASSWORD / ANDROID_KEY_ALIAS / ANDROID_KEY_PASSWORD are not all set.")
+    }
+    if (wantsRelease && requireReleaseSigning && appVersionCode <= 1) {
+        throw new GradleException("Set VERSION_CODE (greater than 1) for a release build.")
+    }
 }

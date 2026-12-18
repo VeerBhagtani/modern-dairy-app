@@ -29,8 +29,12 @@ const db = {
   collection: (c) => ({ doc: (d) => refFor(`${c}/${d}`) }),
   async runTransaction(fn) {
     const writes = [];
-    const out = await fn({ get: async (r) => snap(r._key), update: (r, p) => writes.push([r, p]) });
-    for (const [r, p] of writes) await r.update(p);
+    const out = await fn({
+      get: async (r) => snap(r._key),
+      update: (r, p) => writes.push(() => r.update(p)),
+      set: (r, v) => writes.push(() => r.set(v)),
+    });
+    for (const w of writes) await w();
     return out;
   },
 };
@@ -111,6 +115,9 @@ try {
   ok(r.status === 200 && upd && upd[1] === ADMIN_FIREBASE_UID && upd[2].password === NEW_PW,
     'correct code sets the password on the admin uid');
   ok(authCalls.some((c) => c[0] === 'revoke' && c[1] === ADMIN_FIREBASE_UID), 'every existing admin session is revoked');
+  ok(Number(store.get('admin_security/_global')?.notBefore) > 0,
+    "the backend's own admin JWT sessions are ended too (R11)");
+  ok(audit.some((e) => e.action === 'admin_sessions_revoked_all'), 'the mass sign-out is audit-logged');
   ok(!leaks(r), 'reset response does not echo the password');
   ok(!challenge(), 'the challenge is consumed');
   r = await call('/reset', { which: 0, otp: GOOD_CODE, newPassword: NEW_PW });

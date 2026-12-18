@@ -15,6 +15,39 @@ service cloud.firestore {
     function isOwner() {
       return request.auth != null && resource.data.createdByUid == request.auth.uid;
     }
+
+    // ── Customer phone identity (R1) ─────────────────────────────────────
+    // A customer who signed in with Firebase Phone Authentication carries
+    // phone_number ("+91XXXXXXXXXX") in their ID token, put there by Firebase
+    // after it checked the SMS code. Anonymous sessions carry none.
+    function tokenPhone() {
+      return request.auth == null ? null : request.auth.token.get('phone_number', null);
+    }
+    // Staged roll-out switch, app_config/security.requirePhoneAuth (see
+    // CUSTOMER_PHONE_AUTH.md). Off: app builds from before phone sign-in keep
+    // working anonymously. On: every customer write needs a verified phone.
+    function phoneAuthRequired() {
+      return exists(/databases/$(database)/documents/app_config/security)
+             && get(/databases/$(database)/documents/app_config/security).data.get('requirePhoneAuth', false) == true;
+    }
+    // The phone a customer write names must be the phone Firebase verified,
+    // whenever the caller has one — so a verified customer can never write
+    // as someone else's number — and once the switch is on, they must have one.
+    function phoneMatchesAuth(phone10) {
+      return tokenPhone() != null
+             ? (phone10 is string && '+91' + phone10 == tokenPhone())
+             : !phoneAuthRequired();
+    }
+    // verifiedPhone is optional on an order; when present it must be exactly
+    // the caller's verified phone. It lets the customer reach the order from
+    // another device after signing in with the same number.
+    function verifiedPhoneOk(d) {
+      return d.get('verifiedPhone', null) == null
+             || (tokenPhone() != null && d.verifiedPhone == tokenPhone());
+    }
+    function isVerifiedPhoneOwner() {
+      return tokenPhone() != null && resource.data.get('verifiedPhone', null) == tokenPhone();
+    }
     // Riders are deliberately NOT a Firestore identity. They sign in with
     // nothing — see /deliveries below, which is the only thing they touch.
     // Statuses a customer is still allowed to cancel from — once an order
@@ -93,7 +126,7 @@ service cloud.firestore {
       // real lifecycle; the out-of-band cron then price-checks it.
       allow create: if request.auth != null
                     && request.resource.data.keys().hasAll(['orderNo', 'items', 'subtotal', 'gst', 'delivery', 'total', 'status', 'placedAt', 'createdByUid'])
-                    && request.resource.data.keys().hasOnly(['orderNo', 'items', 'subtotal', 'gst', 'delivery', 'platform', 'total', 'payment', 'customerType', 'company', 'gstin', 'name', 'phone', 'address', 'status', 'createdByUid', 'placedAt'])
+                    && request.resource.data.keys().hasOnly(['orderNo', 'items', 'subtotal', 'gst', 'delivery', 'platform', 'total', 'payment', 'customerType', 'company', 'gstin', 'name', 'phone', 'verifiedPhone', 'address', 'status', 'createdByUid', 'placedAt'])
                     && request.resource.data.createdByUid == request.auth.uid
                     && request.resource.data.status == 'placed'
                     && request.resource.data.customerType in ['b2b', 'b2c']
@@ -120,6 +153,8 @@ service cloud.firestore {
                     // looks at the order later.
                     && (request.resource.data.get('payment', null) == null
                         || request.resource.data.payment in ['credit', 'cod', 'online'])
+                    && phoneMatchesAuth(request.resource.data.get('phone', null))
+                    && verifiedPhoneOk(request.resource.data)
                     && notBlocked(request.resource.data);
 
       // Owner can read their own order (powers live status sync back to the
@@ -127,9 +162,9 @@ service cloud.firestore {
       // ONLY by setting status to 'cancelled', and ONLY that field (plus a
       // cancelledAt timestamp) may change. No human — including the admin —
       // can set an order to cancelled; that status is customer-triggered only.
-      allow read: if isAdmin() || isOwner();
+      allow read: if isAdmin() || isOwner() || isVerifiedPhoneOwner();
       allow update: if isAdmin()
-                    || (isOwner()
+                    || ((isOwner() || isVerifiedPhoneOwner())
                         && isCancellable(resource.data.status)
                         && request.resource.data.status == 'cancelled'
                         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'cancelledAt']));
@@ -273,6 +308,7 @@ service cloud.firestore {
                     && request.resource.data.createdAt == request.time
                     && request.resource.data.phone is string
                     && request.resource.data.phone.matches('^[6-9][0-9]{9}$')
+                    && phoneMatchesAuth(request.resource.data.phone)
                     && strOk(request.resource.data.get('note', null), 300)
                     && strOk(request.resource.data.get('company', null), 200)
                     && strOk(request.resource.data.get('name', null), 120)
@@ -310,6 +346,7 @@ service cloud.firestore {
       allow create: if request.auth != null
                     && accountId == request.auth.uid + '_' + request.resource.data.phone
                     && request.resource.data.keys().hasOnly(['phone', 'type', 'name', 'company', 'gstin', 'address', 'lat', 'lng', 'bankVerified', 'acctLast4', 'createdAt', 'updatedAt'])
+                    && phoneMatchesAuth(request.resource.data.phone)
                     && accountFieldsOk(request.resource.data);
       allow update: if isAdmin()
                     || (request.auth != null
@@ -317,6 +354,7 @@ service cloud.firestore {
                         && request.resource.data.phone == resource.data.phone
                         && request.resource.data.keys().hasOnly(['phone', 'type', 'name', 'company', 'gstin', 'address', 'lat', 'lng', 'bankVerified', 'acctLast4', 'createdAt', 'updatedAt', 'admin'])
                         && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['admin', 'createdAt'])
+                        && phoneMatchesAuth(request.resource.data.phone)
                         && accountFieldsOk(request.resource.data));
       // A get of a missing doc must succeed (the app checks before its first
       // write), so this matches the id pattern rather than reading resource.
@@ -333,13 +371,22 @@ service cloud.firestore {
                     && request.resource.data.at == request.time;
     }
 
+    // Server-only state, written by the backend's service account (which
+    // bypasses these rules) and readable by no client at all — not even the
+    // admin website. A stolen admin browser session must not be able to
+    // un-revoke a backend admin session, reset a rate-limit counter, relink a
+    // customer's phone index, or reset the recovery-code attempt counter.
+    function serverOnly(coll) {
+      return coll in ['admin_sessions', 'admin_security', 'rate_limits', 'customer_phones', 'admin_recovery'];
+    }
+
     // Everything else (customers, wallet ledgers, OTP challenges) holds
     // personal/financial data — admin-only, no exceptions. Rules OR together,
     // so this catch-all names the collection and leaves the audit log out:
     // otherwise its admin write would override the append-only rule above.
     match /{coll}/{document=**} {
-      allow read: if isAdmin();
-      allow write: if isAdmin() && coll != 'admin_audit_log';
+      allow read: if isAdmin() && !serverOnly(coll);
+      allow write: if isAdmin() && coll != 'admin_audit_log' && !serverOnly(coll);
     }
   }
 }

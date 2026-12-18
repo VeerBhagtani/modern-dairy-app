@@ -1,0 +1,149 @@
+name: Build Signed Release (APK + AAB)
+
+# The ONLY way a build meant for customers is produced. Manual trigger;
+# nothing is published or deployed — the signed APK/AAB are left as workflow
+# artifacts for the owner to download, check and distribute.
+# Full process, first-time setup and key-safety rules: ANDROID_RELEASE.md.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions -> Secrets),
+# ideally on the "android-release" environment so a reviewer must approve:
+#   ANDROID_KEYSTORE_BASE64    base64 of the private release keystore (.jks)
+#   ANDROID_KEYSTORE_PASSWORD
+#   ANDROID_KEY_ALIAS
+#   ANDROID_KEY_PASSWORD
+# Repository variable (Variables tab — not secret):
+#   ANDROID_RELEASE_CERT_SHA256  the release certificate's SHA-256 fingerprint.
+#   Once set, a build signed by any other key FAILS, so a replaced keystore
+#   secret can never silently change the app's signing identity.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Version customers see, e.g. 5.20.0"
+        required: true
+      version_code:
+        description: "Whole number, higher than every earlier release (e.g. 52000)"
+        required: true
+
+# Least privilege: the job token can read the repo and nothing else.
+permissions:
+  contents: read
+
+concurrency:
+  group: android-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment: android-release
+    steps:
+      - uses: actions/checkout@v4
+
+      # Inputs reach the shell as environment variables, never as script text.
+      - name: Check inputs
+        env:
+          VERSION_NAME: ${{ github.event.inputs.version_name }}
+          VERSION_CODE: ${{ github.event.inputs.version_code }}
+        run: |
+          [[ "$VERSION_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version_name must look like 5.20.0"; exit 1; }
+          [[ "$VERSION_CODE" =~ ^[0-9]{1,9}$ ]] && [ "$VERSION_CODE" -gt 1 ] || { echo "::error::version_code must be a whole number greater than 1"; exit 1; }
+
+      # No credentials, no build: never fall back to an unsigned or
+      # debug-signed artifact.
+      - name: Check signing secrets are configured
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          missing=""
+          for v in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Release signing secrets missing:$missing. See ANDROID_RELEASE.md."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install dependencies (exactly as locked)
+        run: npm ci
+
+      - name: Production configuration gate
+        run: node scripts/check-release-config.js
+
+      # SECURITY: see scripts/inject-secrets.js — these keys still ship inside
+      # the app until the backend takes those calls over (audit risk R5).
+      - name: Inject build-time secrets into www/secrets.js
+        env:
+          OTP_CUSTOMER_ID: ${{ secrets.OTP_CUSTOMER_ID }}
+          OTP_AUTH_TOKEN: ${{ secrets.OTP_AUTH_TOKEN }}
+          GST_API_KEY: ${{ secrets.GST_API_KEY }}
+          GST_API_SECRET: ${{ secrets.GST_API_SECRET }}
+        run: node scripts/inject-secrets.js
+
+      - name: Sync Capacitor Android project
+        run: npx cap sync android
+
+      - name: Decode release keystore (outside the workspace, owner-only)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build signed release APK and AAB
+        working-directory: android
+        env:
+          REQUIRE_RELEASE_SIGNING: "true"
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          VERSION_NAME: ${{ github.event.inputs.version_name }}
+          VERSION_CODE: ${{ github.event.inputs.version_code }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
+
+      - name: Verify signature, certificate and release settings
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          bash scripts/verify-android-release.sh \
+            android/app/build/outputs/apk/release/app-release.apk \
+            android/app/build/outputs/bundle/release/app-release.aab | tee release-verification.txt
+
+      - name: Name and checksum the artifacts
+        env:
+          VERSION_NAME: ${{ github.event.inputs.version_name }}
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/release/app-release.apk "dist/modern-dairy-v${VERSION_NAME}.apk"
+          cp android/app/build/outputs/bundle/release/app-release.aab "dist/modern-dairy-v${VERSION_NAME}.aab"
+          cp release-verification.txt dist/
+          (cd dist && sha256sum *.apk *.aab > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: modern-dairy-release-${{ github.event.inputs.version_name }}
+          path: dist/
+          retention-days: 30
