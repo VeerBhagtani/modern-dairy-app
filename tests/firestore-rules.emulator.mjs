@@ -225,6 +225,34 @@ async function main() {
   ok(denied(await write('admin', 'customer_phones/9876543210', { customerId: 'attacker' })), '…or relink a customer\'s phone');
   ok(denied(await write('aliceV', 'customer_phones/9876543210', { customerId: 'c1' })), 'customers cannot touch the phone index');
 
+  console.log('— Notify me when back in stock (stock_alerts)');
+  await write('owner', 'products/cow-milk', { name: 'Cow Milk', variants: [{ id: 'v2', label: '1L', stock: 'out' }] });
+  const alertDoc = (uid, over = {}) => ({ uid, phone: '9876543210', name: 'Alice', audience: 'b2c', productKey: 'cow-milk', variantId: 'v2',
+    productName: 'Cow Milk', variantLabel: '1L pouch', status: 'waiting', ...over });
+  const A1 = 'stock_alerts/alice-uid_cow-milk_v2';
+  const mk = (who, path, d) => write(who, path, d, { serverTime: ['createdAt'] });
+  ok(allowed(await mk('alice', A1, alertDoc('alice-uid'))), 'a customer can ask to be notified');
+  ok(allowed(await get('alice', A1)), '…and see their own request');
+  ok(denied(await get('bob', A1)), 'another customer cannot see it');
+  ok(denied(await list('bob', 'stock_alerts')), 'customers cannot list everyone\'s requests');
+  ok(allowed(await list('admin', 'stock_alerts')), 'the office can list all requests');
+  ok(denied(await write('alice', A1, { status: 'notified' }, { mask: ['status'] })), 'a customer cannot mark their request notified');
+  ok(allowed(await write('admin', A1, { status: 'notified' }, { mask: ['status'] })), 'the office can');
+  ok(denied(await mk('bob', 'stock_alerts/alice-uid_cow-milk_v2', alertDoc('alice-uid'))), 'cannot create a request for someone else\'s uid');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_cow-milk_v1', alertDoc('bob-uid'))), 'doc id must match the pack (no duplicates under other ids)');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_no-such_v1', alertDoc('bob-uid', { productKey: 'no-such', variantId: 'v1' }))), 'only for a product that exists');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_cow-milk_v2', alertDoc('bob-uid', { status: 'notified' }))), 'new requests must be waiting');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_cow-milk_v2', alertDoc('bob-uid', { extra: 'x' }))), 'no extra fields');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_cow-milk_v2', alertDoc('bob-uid', { phone: '12345' }))), 'phone must be a valid mobile number');
+  ok(denied(await mk('bob', 'stock_alerts/bob-uid_cow-milk_v2', alertDoc('bob-uid', { name: 'x'.repeat(200) }))), 'name length is capped');
+  ok(denied(await mk('anon', 'stock_alerts/x_cow-milk_v2', alertDoc('x'))), 'signed-out callers cannot create requests');
+  ok(denied(await write('bob', 'stock_alerts/bob-uid_cow-milk_v2', { ...alertDoc('bob-uid'), createdAt: 'yesterday' })), 'createdAt must be the server time');
+  ok(denied(await mk('aliceV', 'stock_alerts/alice-uid_cow-milk_v2', alertDoc('alice-uid', { phone: '9123456789' }))), 'a verified customer can only ask under their own number');
+  ok(denied(await del('bob', A1)), 'another customer cannot withdraw it');
+  ok(allowed(await del('alice', A1)), 'the customer can withdraw their own request');
+  ok(allowed(await mk('alice', A1, alertDoc('alice-uid'))), '…and ask again');
+  ok(allowed(await del('admin', A1)), 'the office can remove a request');
+
   console.log('\nFIRESTORE RULES (emulator): ' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 }

@@ -13,6 +13,11 @@
 // Flow: fetch broadcasts without pushSent:true -> fetch device_tokens for
 // the target audience -> send one FCM message per token -> mark the
 // broadcast pushSent:true so it's never sent twice.
+//
+// It also answers "Notify me when back in stock" requests (stock_alerts):
+// each 'waiting' request whose pack is back in stock gets "Dear <name>,
+// <product> is back in stock with us" on that customer's own devices, and is
+// marked 'notified' so it is sent once.
 'use strict';
 const crypto = require('crypto');
 
@@ -53,6 +58,13 @@ function fromValue(v) {
   if ('booleanValue' in v) return v.booleanValue;
   if ('integerValue' in v) return parseInt(v.integerValue, 10);
   if ('timestampValue' in v) return v.timestampValue;
+  if ('doubleValue' in v) return v.doubleValue;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(fromValue);
+  if ('mapValue' in v) {
+    const o = {};
+    for (const [k, x] of Object.entries(v.mapValue.fields || {})) o[k] = fromValue(x);
+    return o;
+  }
   return null;
 }
 function docToObj(doc) {
@@ -118,6 +130,61 @@ async function sendPush(token, deviceToken, title, body) {
   return { ok: false, status: res.status, body: errBody };
 }
 
+// ── Back-in-stock alerts (pure, unit-tested in tests/stock-alerts.test.mjs) ──
+// A pack counts as back once it is anything but 'out' (the admin Products tab
+// stores 'in' / 'low' / 'out'), on a product that is listed and not disabled.
+function isBackInStock(products, alert) {
+  const p = products.find(x => x.id === alert.productKey);
+  if (!p || p.disabled === true || p.active === false) return false;
+  const v = (p.variants || []).find(x => x && x.id === alert.variantId);
+  if (!v) return false;
+  return typeof v.stock === 'number' ? v.stock > 0 : v.stock !== 'out';
+}
+function dueStockAlerts(alerts, products) {
+  return alerts.filter(a => a.status === 'waiting' && isBackInStock(products, a));
+}
+// Names and product labels are customer-typed / office-typed text: keep them
+// short and on one line so a push can't be stuffed with paragraphs.
+const clean = (s, n) => String(s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+function stockAlertMessage(alert) {
+  const first = clean(alert.name, 80).split(' ')[0];
+  const what = clean([alert.productName, alert.variantLabel].filter(Boolean).join(' '), 120);
+  return {
+    title: 'Back in stock',
+    body: `Dear ${first || 'customer'}, ${what} is back in stock with us. Order now on Modern Dairy!`,
+  };
+}
+function devicesFor(deviceTokens, alert) {
+  return deviceTokens.filter(d => d.uid && d.uid === alert.uid && d.stale !== true);
+}
+
+async function sendStockAlerts(token, deviceTokens) {
+  const [alerts, products] = await Promise.all([
+    firestoreList(token, 'stock_alerts'),
+    firestoreList(token, 'products'),
+  ]);
+  const due = dueStockAlerts(alerts, products);
+  if (!due.length) { console.log('No back-in-stock alerts due.'); return; }
+  for (const a of due) {
+    const { title, body } = stockAlertMessage(a);
+    const targets = devicesFor(deviceTokens, a);
+    let sent = 0;
+    for (const d of targets) {
+      const result = await sendPush(token, d.token, title, body);
+      if (result.ok) sent++;
+      else if (result.status === 404 || result.status === 400) {
+        await firestorePatch(token, 'device_tokens', d.id, { stale: true }).catch(() => {});
+      }
+    }
+    // Marked notified even with no reachable device: the app also tells the
+    // customer itself the next time it opens (announceBackInStock).
+    await firestorePatch(token, 'stock_alerts', a.id, {
+      status: 'notified', notifiedAt: new Date().toISOString(), pushDelivered: sent > 0,
+    });
+    console.log(`Stock alert ${a.id}: ${a.productKey}/${a.variantId} -> ${sent}/${targets.length} device(s).`);
+  }
+}
+
 async function main() {
   const raw = process.env.FCM_SERVICE_ACCOUNT_JSON;
   if (!raw) throw new Error('FCM_SERVICE_ACCOUNT_JSON is not set.');
@@ -128,6 +195,10 @@ async function main() {
     firestoreList(token, 'broadcasts'),
     firestoreList(token, 'device_tokens'),
   ]);
+
+  // Independent of broadcasts: a failure here must not stop those (and
+  // vice versa), so it is caught and reported on its own.
+  await sendStockAlerts(token, deviceTokens).catch(e => { console.error('Stock alerts failed:', e); process.exitCode = 1; });
 
   const pending = broadcasts.filter(b => !b.pushSent);
   if (!pending.length) { console.log('No new broadcasts to push.'); return; }
@@ -154,4 +225,5 @@ async function main() {
   }
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+module.exports = { isBackInStock, dueStockAlerts, stockAlertMessage, devicesFor, fromValue };
+if (require.main === module) main().catch(e => { console.error(e); process.exit(1); });

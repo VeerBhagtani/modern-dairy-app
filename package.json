@@ -12,7 +12,7 @@
     "test:rules": "firebase emulators:exec --only firestore --project demo-modern-dairy \"node tests/firestore-rules.emulator.mjs\"",
     "test:emulators": "firebase emulators:exec --only firestore,auth --project demo-modern-dairy \"node tests/firestore-rules.emulator.mjs && node tests/backend-auth.emulator.mjs\"",
     "test:bills": "node tests/bills-print.test.mjs && node tests/gofrugal.test.mjs",
-    "test:app": "node tests/cancel-visibility.test.mjs"
+    "test:app": "node tests/cancel-visibility.test.mjs && node tests/stock-alerts.test.mjs"
   },
   "dependencies": {
     "@capacitor-community/background-geolocation": "^1.2.26",

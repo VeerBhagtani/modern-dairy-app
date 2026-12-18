@@ -296,6 +296,9 @@ svg{display:block;flex-shrink:0;}
   font-weight:800;letter-spacing:.04em;text-transform:uppercase;border:1.5px solid var(--crimson);}
 .addbtn:active{background:var(--crimson-tint);}
 .addbtn.out{background:#fff;color:var(--ink-3);border-color:var(--line);box-shadow:none;text-transform:none;letter-spacing:0;pointer-events:none;}
+.addbtn.notify{min-width:92px;padding:0 10px;color:var(--brand);border-color:var(--brand);text-transform:none;letter-spacing:0;font-size:var(--t-sm);
+  display:inline-flex;align-items:center;justify-content:center;gap:4px;}
+.addbtn.notify.on{background:var(--brand);color:#fff;}
 
 /* ── CARDS / SECTIONS · bordered, not floating ───────────── */
 .card{background:var(--surface);border:1px solid var(--line-2);border-radius:var(--r-lg);overflow:hidden;}
@@ -713,7 +716,7 @@ if (firebaseConfig.apiKey === "PASTE_API_KEY") {
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js';
 import { getAuth, signInAnonymously, signOut, RecaptchaVerifier, linkWithPhoneNumber, signInWithPhoneNumber,
          PhoneAuthProvider, signInWithCredential } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js';
-import { getFirestore, collection, addDoc, doc, getDoc, getDocs, updateDoc, setDoc, onSnapshot, serverTimestamp, query, where, limit } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
+import { getFirestore, collection, addDoc, doc, getDoc, getDocs, updateDoc, setDoc, deleteDoc, onSnapshot, serverTimestamp, query, where, limit } from 'https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js';
 
 const mirrorConfig = {
   apiKey: "AIzaSyD-3RNHrI9ZPmdTioLiuCi2gjwdNXZH8HI",
@@ -1031,6 +1034,36 @@ window.registerPushToken = async function(fcmToken, audience) {
     // under (buildOrderDoc's createdByUid), since both use ensureSignedIn().
     await setDoc(doc(mirrorDb, 'device_tokens', fcmToken), { token: fcmToken, audience, uid: user.uid, updatedAt: serverTimestamp() });
   } catch (e) { console.warn('Could not register push token:', e); }
+};
+
+// "Notify me when back in stock". One request per install + product + pack
+// (stock_alerts/{uid}_{product}_{pack}); the office sees them in the admin
+// "Notify requests" tab, and the push relay (send-broadcast-push.js) sends
+// "Dear <name>, <product> is back in stock with us" once the pack is back.
+window.mdStockAlert = {
+  async request(a) {
+    const user = await identityFor(a.phone);
+    const ref = doc(mirrorDb, 'stock_alerts', `${user.uid}_${a.productKey}_${a.variantId}`);
+    const data = {
+      uid: user.uid, phone: a.phone, name: String(a.name || '').slice(0, 80),
+      audience: a.audience === 'b2b' ? 'b2b' : 'b2c',
+      productKey: a.productKey, variantId: a.variantId,
+      productName: String(a.productName || '').slice(0, 120), variantLabel: String(a.variantLabel || '').slice(0, 64),
+      status: 'waiting', createdAt: serverTimestamp(),
+    };
+    try { await setDoc(ref, data); }
+    catch (e) {
+      // An earlier request for this pack exists (perhaps already answered):
+      // customers may not edit one, so replace it with a fresh request.
+      if (e?.code !== 'permission-denied') throw e;
+      await deleteDoc(ref);
+      await setDoc(ref, data);
+    }
+  },
+  async cancel(a) {
+    const user = await identityFor(a.phone);
+    await deleteDoc(doc(mirrorDb, 'stock_alerts', `${user.uid}_${a.productKey}_${a.variantId}`));
+  },
 };
 </script>
 <script>
@@ -3154,8 +3187,67 @@ function prow(k,p){
     <div style="display:flex;align-items:flex-end;padding-top:26px;" id="act-${k}-${v.id}" data-act="${esc(k)}::${esc(v.id)}">${qtyControl(k,v)}</div>
   </div>`;
 }
+/* ── Back-in-stock alerts ──────────────────────────────────────────────
+   On a sold-out pack the Add button becomes "Notify me". The request goes to
+   Firestore (window.mdStockAlert) for the office and the push relay, and is
+   remembered on the phone so the button shows it is set and the app can say
+   so itself, next time it opens, if the push did not reach the customer. */
+const STOCK_ALERTS_KEY = 'mda_stock_alerts';
+function stockAlerts(){ try{ return JSON.parse(localStorage.getItem(STOCK_ALERTS_KEY)||'{}') || {}; }catch(_){ return {}; } }
+function saveStockAlerts(m){ try{ localStorage.setItem(STOCK_ALERTS_KEY, JSON.stringify(m)); }catch(_){} }
+const alertKey = (pk, vid) => pk + '::' + vid;
+function notifyBtn(pk, v){
+  const on = !!stockAlerts()[alertKey(pk, v.id)];
+  return on
+    ? `<button class="addbtn notify on" onclick="event.stopPropagation();toggleStockAlert('${jsStr(pk)}','${jsStr(v.id)}')" aria-label="Notification set — tap to cancel">${icon('check',14)} Notifying</button>`
+    : `<button class="addbtn notify" onclick="event.stopPropagation();toggleStockAlert('${jsStr(pk)}','${jsStr(v.id)}')">Notify me</button>`;
+}
+let STOCK_ALERT_BUSY = false;
+async function toggleStockAlert(pk, vid){
+  if(STOCK_ALERT_BUSY) return;
+  const p = CATALOGUE[pk], v = p?.variants.find(x => x.id === vid);
+  if(!p || !v || !S.user?.phone) return;
+  const key = alertKey(pk, vid), all = stockAlerts(), on = !!all[key];
+  const req = { phone: S.user.phone, name: S.user.name || '', audience: isB2B() ? 'b2b' : 'b2c',
+    productKey: pk, variantId: vid, productName: p.name, variantLabel: `${v.label} ${p.unit||''}`.trim() };
+  STOCK_ALERT_BUSY = true;
+  try{
+    if(!window.mdStockAlert) throw new Error('offline');
+    if(on){
+      await window.mdStockAlert.cancel(req);
+      delete all[key]; saveStockAlerts(all);
+      toast('Okay, we won\'t notify you about ' + p.name + '.', 'info');
+    } else {
+      await window.mdStockAlert.request(req);
+      all[key] = { name: p.name, label: req.variantLabel, at: Date.now() }; saveStockAlerts(all);
+      toast('We\'ll notify you when ' + p.name + ' (' + req.variantLabel + ') is back in stock.', 'check');
+    }
+  }catch(e){
+    console.warn('Stock alert failed:', e);
+    toast('Could not save that right now. Check your internet and try again.', 'info');
+  }finally{ STOCK_ALERT_BUSY = false; }
+  repaintRows();
+}
+// On launch: anything this phone asked about that is back in stock gets an
+// in-app message too (the push may not have arrived, e.g. notifications off).
+function announceBackInStock(){
+  const all = stockAlerts(); let changed = false;
+  const back = [];
+  for(const [key, a] of Object.entries(all)){
+    const [pk, vid] = key.split('::');
+    const v = CATALOGUE[pk]?.variants.find(x => x.id === vid);
+    if(!CATALOGUE[pk]){ delete all[key]; changed = true; continue; }
+    if(v && v.stock !== 'out'){ back.push(CATALOGUE[pk].name + ' (' + (a.label || v.label) + ')'); delete all[key]; changed = true; }
+  }
+  if(changed) saveStockAlerts(all);
+  if(back.length){
+    const who = (S.user?.name || '').trim().split(/\s+/)[0];
+    toast(`Dear ${who || 'customer'}, ${back.join(', ')} ${back.length > 1 ? 'are' : 'is'} back in stock with us!`, 'check');
+  }
+}
+
 function qtyControl(pk,v){
-  if(v.stock==='out') return `<span class="addbtn out">Sold out</span>`;
+  if(v.stock==='out') return notifyBtn(pk, v);
   const q = cartQty(pk,v.id);
   if(!q) return `<button class="addbtn" onclick="event.stopPropagation();addToCart('${jsStr(pk)}','${v.id}')">Add</button>`;
   return `<div class="qty" onclick="event.stopPropagation()">
@@ -4880,6 +4972,7 @@ async function boot(){
   if(evaluateAppBlock()) return;
   if(!S.user){ S.screen='login'; paint(); return; }
   S.screen='home'; S.tab='home'; paint();
+  announceBackInStock();
   await Promise.all([loadWallet(), loadOrders()]);
   refreshOrderBlock();
   paint();

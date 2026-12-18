@@ -558,6 +558,7 @@ function renderShell(bodyHtml){
         <button class="tab ${tab==='bills'?'on':''}" data-tab="bills">Bills</button>
         <button class="tab ${tab==='accounts'?'on':''}" data-tab="accounts">Accounts</button>
         <button class="tab ${tab==='products'?'on':''}" data-tab="products">Products</button>
+        <button class="tab ${tab==='stockalerts'?'on':''}" data-tab="stockalerts">${esc(saTabLabel())}</button>
         <button class="tab ${tab==='broadcasts'?'on':''}" data-tab="broadcasts">Broadcasts</button>
         <button class="tab ${tab==='controls'?'on':''}" data-tab="controls" style="color:var(--bad);">Controls</button>
         <button class="tab ${tab==='settings'?'on':''}" data-tab="settings">Settings</button>
@@ -847,6 +848,7 @@ function render(){
   else if(tab==='bills'){ renderShell(billsBody()); wireBillsEvents(); }
   else if(tab==='products'){ renderShell(productsBody()); wireProductsEvents(); }
   else if(tab==='broadcasts'){ renderShell(broadcastsBody()); wireBroadcastsEvents(); }
+  else if(tab==='stockalerts'){ renderShell(stockAlertsBody()); wireStockAlertsEvents(); }
   else if(tab==='maintenance'){ renderShell(maintenanceBody()); wireMaintenanceEvents(); }
   else if(tab==='assistant'){ renderShell(assistantBody()); wireAssistantEvents(); }
   else { renderShell(settingsBody()); wireSettingsEvents(); }
@@ -1914,6 +1916,98 @@ function startProductsListener(){
   }, err => console.error(err));
 }
 
+/* ── Notify requests ("Notify me when back in stock") ─────
+   Customers tap "Notify me" on a sold-out pack in the app; each tap is a
+   stock_alerts doc. This tab shows who is waiting for what. Setting the pack
+   back to "In stock" in the Products tab is all it takes: within a few
+   minutes the push relay (send-broadcast-push.js) sends each of them
+   "Dear <name>, <product> is back in stock with us" and marks it Notified. */
+let stockAlertsList = [];
+let unsubStockAlerts = null;
+let saFilter = 'waiting';
+function saTabLabel(){ const n = stockAlertsList.filter(a => a.status === 'waiting').length; return 'Notify requests' + (n ? ` (${n})` : ''); }
+function startStockAlertsListener(){
+  unsubStockAlerts = onSnapshot(query(collection(db, 'stock_alerts'), orderBy('createdAt', 'desc'), limit(1000)), snap => {
+    stockAlertsList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const t = document.querySelector('.tab[data-tab="stockalerts"]');
+    if(t) t.textContent = saTabLabel();
+    if(tab==='stockalerts') render();
+  }, err => console.error(err));
+}
+function packStock(pk, vid){
+  const p = products.find(x => x.id === pk);
+  const v = (p?.variants || []).find(x => x.id === vid);
+  if(!p || !v) return { label:'Not listed', cls:'cancelled' };
+  const st = typeof v.stock === 'number' ? (v.stock > 0 ? 'in' : 'out') : v.stock;
+  return st === 'out' ? { label:'Out of stock', cls:'cancelled' } : st === 'low' ? { label:'Low stock', cls:'packed' } : { label:'In stock', cls:'delivered' };
+}
+function stockAlertsBody(){
+  const waiting = stockAlertsList.filter(a => a.status === 'waiting');
+  // Demand per pack, most-wanted first.
+  const groups = new Map();
+  for(const a of waiting){
+    const k = a.productKey + '::' + a.variantId;
+    const g = groups.get(k) || { pk:a.productKey, vid:a.variantId, name:a.productName, label:a.variantLabel, n:0, b2b:0 };
+    g.n++; if(a.audience === 'b2b') g.b2b++;
+    groups.set(k, g);
+  }
+  const summary = [...groups.values()].sort((a, b) => b.n - a.n);
+  const list = stockAlertsList.filter(a => saFilter === 'all' || a.status === saFilter);
+  const chip = (id, label) => `<button class="btn-quiet btn-sm" data-sa-filter="${id}" style="background:${saFilter===id?'var(--brand)':'var(--bg)'};color:${saFilter===id?'#fff':'var(--ink)'};">${label}</button>`;
+  return `
+    <div class="card" style="padding:12px;margin-bottom:12px;">
+      <b>Customers waiting for a product</b>
+      <div class="muted" style="font-size:.85rem;margin-top:4px;">
+        When a pack is back, set it to <b>In stock</b> in the <a href="#" data-goto-products>Products</a> tab.
+        Within a few minutes everyone waiting gets a notification: <i>"Dear &lt;name&gt;, &lt;product&gt; is back in stock with us."</i>
+      </div>
+    </div>
+    <div class="card" style="padding:0;overflow:auto;margin-bottom:12px;">
+      ${!summary.length ? `<div class="empty">Nobody is waiting for anything right now.</div>` : `
+      <table>
+        <thead><tr><th>Product</th><th>Pack</th><th>Waiting</th><th>Stock now</th></tr></thead>
+        <tbody>${summary.map(g => { const st = packStock(g.pk, g.vid); return `
+          <tr><td>${esc(g.name)}</td><td>${esc(g.label)}</td>
+            <td><b>${g.n}</b>${g.b2b ? ` <span class="muted">(${g.b2b} business)</span>` : ''}</td>
+            <td><span class="pill ${st.cls}">${st.label}</span></td></tr>`; }).join('')}
+        </tbody>
+      </table>`}
+    </div>
+    <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+      ${chip('waiting','Waiting')}${chip('notified','Notified')}${chip('all','All')}
+      <span class="muted" style="align-self:center;margin-left:6px;">${list.length} request${list.length===1?'':'s'}</span>
+    </div>
+    <div class="card" style="padding:0;overflow:auto;">
+      ${!list.length ? `<div class="empty">No requests here.</div>` : `
+      <table>
+        <thead><tr><th>Customer</th><th>Phone</th><th>Type</th><th>Product</th><th>Asked</th><th>Status</th><th></th></tr></thead>
+        <tbody>${list.map(a => `
+          <tr>
+            <td>${esc(a.name || '—')}</td>
+            <td>${esc(a.phone || '—')}</td>
+            <td>${a.audience === 'b2b' ? 'Business' : 'Personal'}</td>
+            <td>${esc(a.productName)} <span class="muted">${esc(a.variantLabel)}</span></td>
+            <td class="muted">${fmtDate(a.createdAt)}</td>
+            <td>${a.status === 'notified'
+                ? `<span class="pill delivered">Notified</span>${a.pushDelivered === false ? ' <span class="muted" title="No device could receive a push; the app tells them on next open">(in app)</span>' : ''}`
+                : '<span class="pill packed">Waiting</span>'}</td>
+            <td><button class="btn-quiet btn-sm" data-sa-delete="${esc(a.id)}" style="color:var(--bad);">Remove</button></td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`}
+    </div>`;
+}
+function wireStockAlertsEvents(){
+  document.querySelectorAll('[data-sa-filter]').forEach(b => b.onclick = () => { saFilter = b.dataset.saFilter; render(); });
+  const go = document.querySelector('[data-goto-products]');
+  if(go) go.onclick = (e) => { e.preventDefault(); tab = 'products'; render(); };
+  document.querySelectorAll('[data-sa-delete]').forEach(b => b.onclick = async () => {
+    if(!confirm('Remove this request? The customer will not be notified about it.')) return;
+    try{ await deleteDoc(doc(db, 'stock_alerts', b.dataset.saDelete)); logAdmin('stock_alert_removed', b.dataset.saDelete); }
+    catch(e){ alert('Could not remove: ' + e.message); }
+  });
+}
+
 /* ── Broadcasts ───────────────────────────────────────── */
 const AUDIENCE_LABEL = { all: 'Everyone', b2b: 'Business customers', b2c: 'Personal customers' };
 function broadcastsBody(){
@@ -2863,10 +2957,13 @@ onAuthStateChanged(auth, user => {
     loadBlocks();
     startAccountsListener();
     startDriverRequestsListener();
+    startStockAlertsListener();
     render();
   }else{
     if(unsubAccounts){ unsubAccounts(); unsubAccounts = null; }
     if(unsubDriverReqs){ unsubDriverReqs(); unsubDriverReqs = null; }
+    if(unsubStockAlerts){ unsubStockAlerts(); unsubStockAlerts = null; }
+    stockAlertsList = [];
     accounts = []; driverRequests = [];
     if(unsubOrders){ unsubOrders(); unsubOrders = null; }
     if(unsubProducts){ unsubProducts(); unsubProducts = null; }

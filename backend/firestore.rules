@@ -362,6 +362,39 @@ service cloud.firestore {
       allow list, delete: if isAdmin();
     }
 
+    // ── "Notify me when back in stock" ───────────────────────────────────
+    // A customer taps "Notify me" on a sold-out pack. One doc per install,
+    // product and pack (the id), so tapping twice cannot pile up duplicates.
+    // Customers can only create a 'waiting' request for themselves, for a
+    // product that exists, and withdraw it; only the office (and the push
+    // relay's service account, which bypasses rules) can change its status.
+    // The office reads them all in the admin "Notify requests" tab.
+    match /stock_alerts/{alertId} {
+      allow create: if request.auth != null
+                    && request.resource.data.keys().hasOnly(['uid', 'phone', 'name', 'audience', 'productKey', 'variantId', 'productName', 'variantLabel', 'status', 'createdAt'])
+                    && request.resource.data.uid == request.auth.uid
+                    && request.resource.data.productKey is string
+                    && request.resource.data.productKey.matches('[A-Za-z0-9_-]{1,64}')
+                    && request.resource.data.variantId is string
+                    && request.resource.data.variantId.matches('[A-Za-z0-9_-]{1,64}')
+                    && alertId == request.auth.uid + '_' + request.resource.data.productKey + '_' + request.resource.data.variantId
+                    && exists(/databases/$(database)/documents/products/$(request.resource.data.productKey))
+                    && request.resource.data.phone is string
+                    && request.resource.data.phone.matches('[6-9][0-9]{9}')
+                    && phoneMatchesAuth(request.resource.data.phone)
+                    && request.resource.data.audience in ['b2b', 'b2c']
+                    && strOk(request.resource.data.get('name', null), 80)
+                    && request.resource.data.productName is string && request.resource.data.productName.size() <= 120
+                    && request.resource.data.variantLabel is string && request.resource.data.variantLabel.size() <= 64
+                    && request.resource.data.status == 'waiting'
+                    && request.resource.data.createdAt == request.time;
+      // Withdraw your own request (also how the app re-asks after a request
+      // was already answered).
+      allow delete: if isAdmin() || (request.auth != null && resource.data.uid == request.auth.uid);
+      allow get, list: if isAdmin() || (request.auth != null && resource.data.uid == request.auth.uid);
+      allow update: if isAdmin();
+    }
+
     // Admin audit trail: append-only, even for the admin. A stolen admin
     // session must not be able to erase the record of what it did. The cron
     // scripts use a service account and are not bound by these rules.
