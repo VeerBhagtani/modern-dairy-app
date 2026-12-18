@@ -1,6 +1,35 @@
 # Modern Dairy App — Progress
 
-Last updated: 2026-09-11
+Last updated: 2026-12-18
+
+## Session of 2026-12-18 — v5.19.2: rider shown in the wrong city — READ THIS FIRST
+
+**Bug:** once a rider was assigned, customers saw the rider in Bangalore.
+Nothing in the code was hardcoded; both reverse-geocoders were checked and
+return the right city. Cause: before GPS locks on, a phone can report a rough
+Wi-Fi/tower/network guess, sometimes in another city, and the Chrome rider
+page (`legal/ride/index.html`) sent every fix with no accuracy check. In-app
+rider mode (`riderFixUsable` in `www/index.html`) always let the first fix
+through however rough.
+
+**Fix (PR #10, merged, deployed, released):**
+- Rider page: a fix worse than 1 km is never sent; 100 m–1 km only after 30 s
+  with nothing better; no cached fixes (`maximumAge: 0`). Meanwhile the rider
+  sees "Waiting for GPS… turn on Location and 'Use precise location' for
+  Chrome". Constants `GOOD_M`, `MAX_M`, `ROUGH_WAIT_MS`.
+- In-app rider mode: same 1 km cap; the 30 s rough-fix wait counts from the
+  start of tracking (`RIDER.startedAt`).
+- Hosting deployed 2026-12-18, with the owner's go-ahead; the live `/ride/`
+  page was checked and carries the fix.
+- **Latest APK: v5.19.2-debug**
+  https://github.com/VeerBhagtani/modern-dairy-app/releases/download/v5.19.2-debug/modern-dairy-v5.19.2-debug.apk
+- **Not yet tried on a real phone with a real delivery.**
+
+**Tooling on this PC:** no system Node. A portable Node + `firebase-tools` is in
+`C:\Users\bhagt\.local\node\node-v26.15.1-win-x64` (not on PATH; call
+`firebase.cmd` there). Firebase CLI is signed in as the owner; Git Credential
+Manager holds the GitHub login. `gh` is not installed, so PRs/releases go
+through the GitHub REST API with the GCM token.
 
 ## Session of 2026-09-11 — tracking fix, Request a driver, Account Center — READ THIS FIRST
 
