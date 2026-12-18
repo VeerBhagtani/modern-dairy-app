@@ -87,7 +87,7 @@ const codeOf = (s) => String(s || '').split('#').pop().toUpperCase().replace(/[^
 const RIDER_KEY = 'md_ride_rider';
 
 const R = { code:'', d:null, state:'loading', err:'', name:'', phone:'',
-  sharing:false, watch:null, lock:null, pos:null, sentAt:0, sentPos:null, sent:0, sentClock:null,
+  sharing:false, watch:null, lock:null, pos:null, startedAt:0, roughM:0, sentAt:0, sentPos:null, sent:0, sentClock:null,
   unsub:null, map:null, me:null, dest:null, fitted:false };
 try { const s = JSON.parse(localStorage.getItem(RIDER_KEY) || 'null'); if (s) { R.name = s.name || ''; R.phone = s.phone || ''; } } catch (e) {}
 
@@ -110,6 +110,11 @@ function distText(){
   return km < 1 ? `${Math.round(km * 1000)} m away (straight line)` : `${km.toFixed(1)} km away (straight line)`;
 }
 function statusText(){
+  if (R.roughM) {
+    const far = R.roughM >= 1000 ? `${Math.round(R.roughM / 1000)} km` : `${Math.round(R.roughM)} m`;
+    return `Waiting for GPS — your phone only knows your location to within ${far}, so it is not being sent yet. `
+      + 'Turn on Location (and "Use precise location" for Chrome) and step outside if you can.';
+  }
   return R.sent
     ? `${R.sent} update${R.sent === 1 ? '' : 's'} sent · last at ${R.sentClock.toLocaleTimeString('en-IN', { hour:'numeric', minute:'2-digit' })}`
     : 'Waiting for your first GPS fix…';
@@ -234,7 +239,8 @@ async function startSharing(){
   }
   if (!navigator.geolocation) { R.err = "This browser can't share location. Open the link in Chrome."; render(); return; }
   R.err = '';
-  R.watch = navigator.geolocation.watchPosition(onFix, onFixError, { enableHighAccuracy:true, maximumAge:10000, timeout:30000 });
+  R.startedAt = Date.now(); R.roughM = 0;
+  R.watch = navigator.geolocation.watchPosition(onFix, onFixError, { enableHighAccuracy:true, maximumAge:0, timeout:30000 });
   R.sharing = true;
   await keepAwake();
   render();
@@ -256,11 +262,25 @@ function onFixError(e){
     : 'Could not get your location: ' + e.message;
   stopSharing(); render();
 }
+/* Before GPS locks on, a phone can report a rough guess from Wi-Fi, mobile
+   towers or the network, sometimes in another city entirely. Such a guess
+   must never reach the customer's map. A fix within GOOD_M is always used.
+   A rougher one (up to MAX_M) is used only after ROUGH_WAIT_MS with nothing
+   better, because a slightly rough rider beats a frozen one. Anything worse
+   than MAX_M is never sent. */
+const GOOD_M = 100, MAX_M = 1000, ROUGH_WAIT_MS = 30000;
 async function onFix(p){
   const here = [p.coords.latitude, p.coords.longitude];
+  const acc = typeof p.coords.accuracy === 'number' ? p.coords.accuracy : 0;
+  const now = Date.now();
+  const waited = now - (R.sentAt || R.startedAt);
+  if (acc > MAX_M || (acc > GOOD_M && waited < ROUGH_WAIT_MS)) {
+    if (acc > MAX_M) { R.roughM = acc; if ($('status')) $('status').textContent = statusText(); }
+    return;
+  }
+  R.roughM = 0;
   R.pos = here; moveMe();
   if ($('dist')) $('dist').textContent = distText();
-  const now = Date.now();
   const moved = R.sentPos ? distKm(R.sentPos, here) * 1000 : Infinity;
   // Real movement, or a heartbeat every 30 s so the customer's map never looks stale.
   if (moved < 25 && now - R.sentAt < 30000) return;
