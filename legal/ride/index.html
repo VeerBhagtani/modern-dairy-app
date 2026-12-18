@@ -298,6 +298,11 @@ async function onFix(p){
   }
 }
 
+function finishTrip(){
+  stopSharing();
+  R.d = { ...(R.d || {}), active: false };
+  R.state = 'done'; render();
+}
 async function load(){
   if (R.unsub) { R.unsub(); R.unsub = null; }
   stopSharing();
@@ -314,8 +319,13 @@ async function load(){
       if (!s.exists()) return;
       R.d = s.data();
       if (R.d.active === false && R.state !== 'done') { R.state = 'done'; render(); }
+    }, (err) => {
+      // A closed trip is no longer readable — it holds the customer's address
+      // — so the office closing it arrives here as a refusal, not a snapshot.
+      if (err && err.code === 'permission-denied') { finishTrip(); }
     });
   } catch (e) {
+    if (e && e.code === 'permission-denied') { finishTrip(); return; }
     R.state = 'error'; R.err = 'Could not open the delivery. Check your internet connection.'; render();
   }
 }

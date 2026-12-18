@@ -4,6 +4,7 @@ const { col, db, FieldValue } = require('../services/firestore');
 const { requireAuth } = require('../middleware/auth');
 const { writeLimiter } = require('../middleware/rateLimit');
 const { isValidId, isPositiveInt, isOptionalBoundedString } = require('../middleware/validate');
+const { unitPriceFor, totalsFor, minOrderFor } = require('../services/pricing');
 
 router.use(requireAuth());
 
@@ -59,11 +60,18 @@ router.post('/', writeLimiter, async (req, res) => {
         }
       }
 
-      const [configSnap, ...productSnaps] = await Promise.all([
+      const [customerSnap, configSnap, ...productSnaps] = await Promise.all([
+        tx.get(col.customers().doc(req.userId)),
         tx.get(col.appConfig()),
         ...items.map(i => tx.get(col.products().doc(i.productId))),
       ]);
       const appConfig = configSnap.exists ? configSnap.data() : {};
+      // The price tier comes from the customer's own server-side record,
+      // never from the request. This used to charge everyone variant.b2b
+      // (the wholesale price), so a personal customer would have paid less
+      // than the MRP the app showed them.
+      if (!customerSnap.exists) throw httpError(403, 'Account not found. Please sign in again.');
+      const customerType = customerSnap.data().customerType === 'b2b' ? 'b2b' : 'b2c';
 
       let subtotal = 0;
       const lineItems = [];
@@ -81,7 +89,8 @@ router.post('/', writeLimiter, async (req, res) => {
           throw httpError(400, `${product.name} (${variant.label}) requires a minimum quantity of ${variant.moq}`);
         }
 
-        const unitPrice = Number(variant.b2b ?? variant.mrp);
+        const unitPrice = unitPriceFor(variant, customerType);
+        if (unitPrice == null) throw httpError(400, `${product.name} (${variant.label}) has no price set`);
         const lineTotal = unitPrice * qty;
         subtotal += lineTotal;
         lineItems.push({
@@ -91,13 +100,12 @@ router.post('/', writeLimiter, async (req, res) => {
         });
       }
 
-      const gstRate = Number(appConfig.gstRate ?? 0.05);
-      const gstAmount = Math.round(subtotal * gstRate);
-      const deliveryFee = Number(appConfig.deliveryFee ?? 0);
-      const platformFee = Number(appConfig.platformFee ?? 2);
-      const total = subtotal + gstAmount + deliveryFee + platformFee;
+      // Same GST rounding, free-delivery rule and business-only minimum as
+      // the app's cartTotals()/movMet() — see services/pricing.js.
+      const t = totalsFor(subtotal, customerType, appConfig, lineItems.length > 0);
+      const gstAmount = t.gst, deliveryFee = t.delivery, platformFee = t.platform, total = t.total;
 
-      const minOrderValue = Number(appConfig.minOrderValue ?? 0);
+      const minOrderValue = minOrderFor(customerType, appConfig);
       if (subtotal < minOrderValue) {
         throw httpError(400, `Minimum order value is ₹${minOrderValue}. Current subtotal is ₹${subtotal}.`);
       }
@@ -105,7 +113,7 @@ router.post('/', writeLimiter, async (req, res) => {
       const orderNo = 'MD' + Date.now().toString(36).toUpperCase();
       const orderRef = col.orders().doc(uuid());
       const orderData = {
-        customerId: req.userId, orderNo, items: lineItems,
+        customerId: req.userId, customerType, orderNo, items: lineItems,
         subtotal, gstAmount, deliveryFee, platformFee, total,
         status: 'placed', idempotencyKey: key,
         placedAt: FieldValue.serverTimestamp(),

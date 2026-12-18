@@ -14,6 +14,8 @@ async function getAccessToken() {
     throw err;
   }
   const res = await fetch(AUTH_URL, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({
@@ -31,6 +33,8 @@ async function getAccessToken() {
 async function createDelivery({ customerId, pickup, dropoff, manifest }) {
   const token = await getAccessToken();
   const res = await fetch(`${API_BASE}/customers/${customerId}/deliveries`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -57,6 +61,8 @@ async function createDelivery({ customerId, pickup, dropoff, manifest }) {
 async function getDeliveryQuote({ customerId, pickupAddress, dropoffAddress }) {
   const token = await getAccessToken();
   const res = await fetch(`${API_BASE}/customers/${customerId}/delivery_quotes`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ pickup_address: pickupAddress, dropoff_address: dropoffAddress }),

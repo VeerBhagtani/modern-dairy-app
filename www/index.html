@@ -3221,13 +3221,21 @@ function confirmClear(){
    15. CHECKOUT — business credit is the primary B2B rail
    ═══════════════════════════════════════════════════════════ */
 let PAY = 'credit';
+/* SECURITY: "Pay online" placed the order with no payment gateway behind it
+   at all, and the order then read "Paid online" to the customer while no
+   money had moved and nothing told the office. An online payment is only
+   real once a server has verified it (the Razorpay signature check belongs
+   in the backend, which is not deployed), so the option stays hidden until
+   that exists. Flip this only together with server-side verification. */
+const ONLINE_PAYMENT_READY = false;
+function onlinePaymentAllowed(){ return ONLINE_PAYMENT_READY && !APPCFG.paymentsDisabled; }
 function scrCheckout(){
   const t=cartTotals();
   const bal=S.wallet.balance;
   const enough=bal>=t.total;
   // Respect the admin kill switches — fall back to a still-allowed method.
   if(PAY==='credit' && (APPCFG.creditDisabled || !APPCFG.walletEnabled)) PAY='cod';
-  if(PAY==='online' && APPCFG.paymentsDisabled) PAY='cod';
+  if(PAY==='online' && !onlinePaymentAllowed()) PAY='cod';
   if(!S.cart.length) return `<div class="screen on">${navBar('Checkout')}
     ${stateBlock('cart','Nothing to check out','Your order is empty.',
     `<button class="btn" style="max-width:200px;" onclick="switchTab('catalogue')">Browse catalogue</button>`)}</div>`;
@@ -3272,11 +3280,11 @@ function scrCheckout(){
                 <span>Balance after</span><span class="num">${money(bal-t.total)}</span></div>
             </div>`:`
             <div class="banner bad mt-12">${icon('alert',17)}
-              <div>Short by <b>${money(t.total-bal)}</b>. Top up your wallet or pay online.</div></div>
+              <div>Short by <b>${money(t.total-bal)}</b>. Top up your wallet${onlinePaymentAllowed()?' or pay online':' or pay on delivery'}.</div></div>
             <button class="btn btn-sm btn-ghost mt-8" style="width:100%;" onclick="event.stopPropagation();go('wallet')">Top up wallet</button>`):''}
         </button>`:''}
 
-        ${!APPCFG.paymentsDisabled?`<button class="card mb-8" style="width:100%;text-align:left;padding:14px;${PAY==='online'?'border-color:var(--brand);background:var(--brand-tint);':''}"
+        ${onlinePaymentAllowed()?`<button class="card mb-8" style="width:100%;text-align:left;padding:14px;${PAY==='online'?'border-color:var(--brand);background:var(--brand-tint);':''}"
                 onclick="PAY='online';paint()">
           <div class="row gap-12">
             <div class="lrow-ic" style="${PAY==='online'?'background:var(--brand);color:#fff;':''}">${icon('shield',18)}</div>
@@ -3406,7 +3414,7 @@ function scrPlaced(){
             <div class="t-base" style="font-weight:600;">${esc(o.deliverySlot||'Tomorrow, 7:00 AM – 11:00 AM')}</div></div></div>
           <div class="lrow"><div class="lrow-body"><div class="t-sm muted">Amount</div>
             <div class="t-base num" style="font-weight:700;">${money(o.total||0)}</div></div>
-            <span class="pill ${o.payment==='credit'?'b':'n'}">${o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Paid online'}</span></div>
+            <span class="pill ${o.payment==='credit'?'b':'n'}">${o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Online payment (to be confirmed)'}</span></div>
           ${o.txnId?`<div class="lrow"><div class="lrow-body"><div class="t-sm muted">Transaction</div>
             <div class="t-base num">${esc(o.txnId)}</div></div></div>`:''}
         </div>
@@ -3620,7 +3628,7 @@ function scrOrder(){
       <div class="section">
         <div class="eyebrow mb-12">Payment</div>
         <div class="row between mb-8"><span class="t-md muted">Method</span>
-          <span class="t-md" style="font-weight:600;">${o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Paid online'}</span></div>
+          <span class="t-md" style="font-weight:600;">${o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Online payment (to be confirmed)'}</span></div>
         ${o.txnId?`<div class="row between"><span class="t-md muted">Transaction</span>
           <span class="t-md num">${esc(o.txnId)}</span></div>`:''}
       </div>
@@ -3862,7 +3870,7 @@ function invoicePayload(o){
     items:(o.items||[]).map(i=>[i.name, i.label||'', Number(i.qty)||0, Number(i.price)||0]),
     sub:o.subtotal ?? (o.total-(o.gst||0)-(o.delivery||0)-(o.platform||0)),
     gst:o.gst||0, del:o.delivery||0, plat:o.platform||0, tot:o.total||0,
-    pay:o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Paid online',
+    pay:o.payment==='credit'?'Business credit':o.payment==='cod'?'Pay on delivery':'Online payment (to be confirmed)',
   };
 }
 function openInvoicePdf(){
@@ -4362,7 +4370,12 @@ async function riderLookup(typed){
       RIDER.lookupTried = null;
     }
   }catch(e){
-    RIDER.error = 'Could not look that up. Check your connection.';
+    // A finished delivery is no longer readable (it holds the customer's
+    // address), so the rules refuse it: that means "completed", not "offline".
+    RIDER.error = (e && e.code === 'permission-denied')
+      ? 'That delivery has already been completed.'
+      : 'Could not look that up. Check your connection.';
+    if(e && e.code === 'permission-denied') RIDER.lookupTried = raw;
   }finally{
     RIDER.looking = false;
     paint();
@@ -4814,14 +4827,15 @@ let ORDER_BLOCKED = false;
 async function refreshOrderBlock(){
   if(!S.user?.phone){ ORDER_BLOCKED = false; return; }
   try{
-    const res = await fetch('https://firestore.googleapis.com/v1/projects/modern-dairy-pune/databases/(default)/documents/order_blocks_public/hashes');
-    if(!res.ok){ if(res.status===404) ORDER_BLOCKED = false; return; }
-    const doc = await res.json();
-    const arr = (doc.fields && doc.fields.hashes && doc.fields.hashes.arrayValue && doc.fields.hashes.arrayValue.values) || [];
-    const hashes = arr.map(v=>v.stringValue).filter(Boolean);
+    // Ask about this phone only: order_blocks_public/h_<sha256(phone)> exists
+    // while it is on hold. (The old single document listing every blocked
+    // hash is gone — it let anyone recover the whole hold list.)
     const mine = await sha256Hex(String(S.user.phone));
+    if(!mine) return;
+    const res = await fetch('https://firestore.googleapis.com/v1/projects/modern-dairy-pune/databases/(default)/documents/order_blocks_public/h_' + mine);
+    if(!res.ok && res.status !== 404) return;   // offline / server trouble — leave current state
     const wasBlocked = ORDER_BLOCKED;
-    ORDER_BLOCKED = !!mine && hashes.includes(mine);
+    ORDER_BLOCKED = res.ok;
     if(ORDER_BLOCKED !== wasBlocked && (S.screen==='home' || S.screen==='checkout')) paint();
   }catch(e){ /* offline — leave current state */ }
 }

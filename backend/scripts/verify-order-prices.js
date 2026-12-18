@@ -24,7 +24,6 @@ const crypto = require('crypto');
 const PROJECT_ID = 'modern-dairy-pune';
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${PROJECT_ID}/databases/(default)/documents`;
 const SCOPES = 'https://www.googleapis.com/auth/datastore';
-const PRICE_TOLERANCE_PAISE = 1; // rupee rounding slack
 
 function base64url(input) {
   return Buffer.from(input).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -120,19 +119,31 @@ async function firestorePatch(token, collection, id, fields) {
   if (!res.ok) throw new Error(`Firestore patch ${collection}/${id} failed (${res.status}): ${await res.text()}`);
 }
 
-function expectedUnitPrice(product, vid, customerType) {
-  const variant = (product?.variants || []).find(v => v.id === vid);
-  if (!variant) return null;
-  // The customer app tags orders with customerType 'b2b' | 'b2c' (see
-  // buildOrderDoc in www/index.html) — NOT 'business'. Matching the real
-  // value is what makes b2b price verification actually fire; the old
-  // 'business' check never matched, so every b2b order was validated
-  // against the (higher) mrp and false-flagged. Residual limitation until
-  // the backend deploys: there's no server-side customer record here, so a
-  // b2c buyer could still tag an order 'b2b' to be checked against the b2b
-  // price — a small (b2b-vs-b2c gap) exposure, unlike the total forgery
-  // closed below. Real fix is server-side pricing on Cloud Run.
-  return customerType === 'b2b' ? variant.b2b : variant.mrp;
+// The pricing rules themselves live in one shared module so this check and
+// the backend's own order route can never drift apart.
+const { checkOrder } = require('../src/services/pricing');
+
+async function firestoreGet(token, collection, id) {
+  const res = await fetch(`${FIRESTORE_BASE}/${encodeURIComponent(collection)}/${encodeURIComponent(id)}`,
+    { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`Firestore get ${collection}/${id} failed (${res.status}): ${await res.text()}`);
+  return docToObj(await res.json());
+}
+
+// What to write back for one order. Only an order still at 'placed' is moved
+// to pending_confirmation: once the office has acted on it (confirmed, sent
+// out, denied) or the customer has cancelled it, the flag alone is enough,
+// and resetting the status would undo their decision.
+function verdictPatch(order, problems) {
+  if (!problems.length) return { priceVerified: true, priceMismatch: false };
+  const patch = {
+    priceVerified: true,
+    priceMismatch: true,
+    priceMismatchDetail: problems.join(' | ').slice(0, 1400),
+  };
+  if (order.status === 'placed') patch.status = 'pending_confirmation';
+  return patch;
 }
 
 async function main() {
@@ -141,9 +152,10 @@ async function main() {
   const sa = JSON.parse(raw);
   const token = await getAccessToken(sa);
 
-  const [products, orders] = await Promise.all([
+  const [products, orders, config] = await Promise.all([
     firestoreList(token, 'products'),
     firestoreList(token, 'orders'),
+    firestoreGet(token, 'app_config', 'singleton'),
   ]);
   const productsById = Object.fromEntries(products.map(p => [p.id, p]));
 
@@ -151,46 +163,21 @@ async function main() {
   if (!pending.length) { console.log('No new orders to price-check.'); return; }
 
   for (const o of pending) {
-    const mismatches = [];
-    // Recompute the true line-items subtotal from the live catalogue as we go,
-    // so we can also catch a forged *total* — the firestore.rules only bound
-    // total to 0<t<=500000 and can't sum a variable-length item list, so a
-    // write with real item prices but total:1 would otherwise pass rules AND
-    // (before this) be blessed priceMismatch:false. The order total can never
-    // legitimately be below the sum of its catalogue-priced line items
-    // (gst/delivery only add to it), so total < that sum = tampering.
-    let expectedItemsSum = 0;
-    for (const item of o.items || []) {
-      const expected = expectedUnitPrice(productsById[item.pk], item.vid, o.customerType);
-      const qty = Number(item.qty) || 0;
-      if (expected == null) {
-        mismatches.push(`${item.name || item.pk}: product/variant no longer exists`);
-        expectedItemsSum += (Number(item.price) || 0) * qty; // fall back to charged price
-        continue;
-      }
-      expectedItemsSum += expected * qty;
-      if (Math.abs((item.price ?? 0) - expected) > PRICE_TOLERANCE_PAISE) {
-        mismatches.push(`${item.name || item.pk}: charged ₹${item.price}, catalogue price is ₹${expected}`);
-      }
+    // Every part of the bill is re-derived: each item's price and MOQ, the
+    // subtotal, GST, delivery and platform fees, the total and the minimum
+    // order. Before, only "total below the items" was caught, so an order
+    // could declare gst: 0 and no fees and still pass.
+    const problems = checkOrder(o, productsById, config || {});
+    if (problems.length) {
+      console.warn(`Order ${o.id} (${o.orderNo || o.id}) has ${problems.length} problem(s):`);
+      problems.forEach(m => console.warn(`  - ${m}`));
     }
-    const total = Number(o.total) || 0;
-    if (total + PRICE_TOLERANCE_PAISE < expectedItemsSum) {
-      mismatches.push(`order total ₹${o.total} is below the catalogue value of its items (₹${expectedItemsSum})`);
-    }
-
-    if (mismatches.length) {
-      console.warn(`Order ${o.id} (${o.orderNo || o.id}) has ${mismatches.length} price mismatch(es):`);
-      mismatches.forEach(m => console.warn(`  - ${m}`));
-      await firestorePatch(token, 'orders', o.id, {
-        priceVerified: true,
-        priceMismatch: true,
-        priceMismatchDetail: mismatches.join(' | ').slice(0, 1400),
-        status: 'pending_confirmation',
-      });
-    } else {
-      await firestorePatch(token, 'orders', o.id, { priceVerified: true, priceMismatch: false });
-    }
+    await firestorePatch(token, 'orders', o.id, verdictPatch(o, problems));
   }
 }
 
-main().catch(e => { console.error(e); process.exit(1); });
+if (require.main === module) {
+  main().catch(e => { console.error(e); process.exit(1); });
+}
+
+module.exports = { verdictPatch };

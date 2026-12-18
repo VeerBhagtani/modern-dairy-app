@@ -1,0 +1,179 @@
+# Security Audit & Remediation — Modern Dairy — 2026-12-18
+
+Branch: `security/modern-dairy-security-hardening` · Follows `SECURITY_HARDENING_2026-08-21.md`.
+
+> **Honest status.** This pass fixed every verified vulnerability that could be
+> fixed without changing how the business works. It does **not** make the app
+> unhackable. The largest risks that remain are architectural: customer
+> identity and payments are verified on the phone, not on a server, because
+> the backend is still not deployed. Those are listed under *Remaining risks*
+> with what it would take to close each.
+
+## Architecture as audited
+
+| Part | What it is | Trust boundary |
+|---|---|---|
+| `www/index.html` | Capacitor Android app (DEMO mode: no backend). Customer accounts, OTP, password and wallet live on the phone. Orders, account profiles, driver requests and push tokens are written straight to Firestore under an anonymous Firebase session. | Client — untrusted |
+| `legal/admin/` | Admin website (Firebase Hosting). Firebase email/password login, pinned to one admin uid. | Authenticated by Firebase Auth |
+| `legal/ride/` | Rider page, no login; a random 10-character delivery code is the key. | Client — untrusted |
+| `legal/invoice/` | Renders an invoice copy from data packed in the URL fragment. | Client — untrusted |
+| `backend/firestore.rules` | **The real security boundary today.** | Server |
+| `backend/scripts/*` + `.github/workflows/*` | Cron relays on GitHub Actions holding the Firestore service-account key (price check, push, GST re-verify, nightly AI audit, apply-audit-fixes). | Server (CI) |
+| `backend/src/` | Express API (Cloud Run) — **written but not deployed**. Server-side pricing, OTP, GST, GoFrugal, wallet. | Server (future) |
+
+Integrations: Message Central OTP and sandbox.co.in GST (both called from the
+app — keys CI-injected into the APK), GoFrugal and Razorpay (backend only,
+undeployed), FCM (cron), Anthropic (admin assistant — key kept in the admin's
+own browser; nightly audit — CI secret), OpenStreetMap/BigDataCloud (keyless).
+
+## Scanners and tests actually run
+
+| Tool | Result |
+|---|---|
+| Firestore rules in the **emulator** (`npm run test:rules`, new, 56 cases) | **56/56 pass**. Same suite against the previous rules: 46 pass, the 10 new cases fail — the holes were real and nothing the app relies on changed. |
+| New regression suite `tests/security-hardening-2026-12.test.mjs` | **54/54 pass**; mutation-checked (re-introducing two bugs makes it fail). |
+| Existing suites (frontend 59, backend 35, admin-recovery 19, bills 137, gofrugal 27, cancel-visibility 16) | **all pass** (293) |
+| `scripts/check-no-secrets.js`, `check-secrets-placeholder.js` | clean |
+| Git-history secret search (all branches) | 4 previously leaked credentials still present — see *Secrets* |
+| `npm audit --omit=dev` (app, what ships) | 2 critical → **0** |
+| `npm audit` (backend) | 10 (2 critical, 3 high) → **0** |
+| `npm audit` (app incl. build tooling) | 11 → 5 (all in `@capacitor/cli`, CI-only) |
+| `node --check` on all 13 inline scripts of the 4 pages | 0 errors |
+| `npx cap sync android` | succeeds |
+| Manual review | rules, admin site, rider/invoice pages, app auth/OTP/checkout/wallet, backend routes & middleware, all cron scripts and workflows, Android manifest/activity/Gradle |
+
+## Findings fixed
+
+### HIGH
+
+**H1 — A stranger's pull request could run with the full database key.**
+*Component:* `backend/scripts/apply-audit-fixes.js` (Actions, every 10 min).
+*Root cause:* it checked out the newest open PR whose *branch name* started
+`nightly-audit/` and ran its `npm run test:security` with
+`FCM_SERVICE_ACCOUNT_JSON` in the environment. The repo is public; anyone can
+open a PR from a fork with that branch name. *Impact:* the next "Apply" click
+in the admin panel would run attacker code with read/write on every customer,
+order and price. *Fix:* only same-repo PRs authored by the GitHub Actions bot
+qualify; the PR's install and tests run with every secret stripped from their
+environment; nothing is spawned after the PR's code runs (a planted git
+config could otherwise run with the parent's environment). The nightly audit's
+own checks (which run after AI-proposed edits) also lose all secrets.
+*Tests:* forks, impostor authors and bad input all rejected; env stripped.
+
+**H2 — "Pay online" took no payment but told the customer "Paid online".**
+*Component:* app checkout, order screens, invoice copy, admin order view.
+*Root cause:* the option placed the order with no gateway behind it; the admin
+site never showed the payment method, so the office could not tell.
+*Impact:* goods delivered on the belief they were paid; customer disputes.
+*Fix:* the option is hidden until a server verifies payments
+(`ONLINE_PAYMENT_READY`, to be flipped only together with backend signature
+verification); no screen says "Paid online" any more; the admin order view now
+shows the payment method (online flagged *"NOT verified, collect payment"*)
+plus subtotal/GST/fees. The rules now accept only `credit`/`cod`/`online`.
+
+**H3 — Backend would charge every customer the wholesale price.**
+*Component:* `backend/src/routes/orders.js` (undeployed). *Root cause:*
+`variant.b2b ?? variant.mrp` regardless of customer; minimum order and
+delivery fee also differed from the app. *Fix:* new
+`backend/src/services/pricing.js` — one pricing definition shared by the
+route and the price-check cron; the tier comes from the customer's server-side
+record. A test runs the app's real `cartTotals()` against it so they cannot
+drift.
+
+### MEDIUM
+
+**M1 — Order price check missed stripped GST, fees, MOQ and minimum order.**
+*Component:* `verify-order-prices.js` (the compensating control for direct
+Firestore orders). It only caught "total below item prices", so an order
+declaring `gst: 0`, no fees, or below MOQ passed. *Fix:* every part is now
+re-derived (item price by tier, whole-number qty, MOQ, subtotal = items,
+GST, delivery, platform fee, total, business minimum), using live
+`app_config`. It also no longer resets an order the office already moved.
+
+**M2 — Anyone could recover the list of customers on payment hold.**
+*Component:* `order_blocks_public/hashes` (public read). Unsalted SHA-256 of a
+10-digit mobile number is brute-forced in minutes. *Fix:* one document per
+blocked number (`h_<hash>`), get-only, never list; old list document emptied
+and made admin-only; the app checks its own number only. The admin site
+migrates existing holds on load.
+
+**M3 — Finished deliveries stayed readable forever.** A delivery holds the
+customer's name, phone and address; anyone signed in with an old link (or a
+legacy order-number id, which is guessable) could read it after the trip.
+*Fix:* readable only while `active`; the app and rider page show
+"completed" instead of an error.
+
+**M4 — Admin audit log could be edited or deleted** (catch-all admin write),
+so a stolen admin session could erase its tracks; order status changes and
+denials were not logged at all. *Fix:* append-only `admin_audit_log` with
+server time; catch-all no longer covers it; status changes and denials logged.
+
+**M5 — Critical Capacitor advisory in the shipped app** (GHSA-rvm3-566m-v7fv,
+remote content loadable at the app origin via the proxy path).
+*Fix:* `@capacitor/*` 6.2.1 → 6.2.4 (patch release, same major).
+
+**M6 — Backend dependency advisories** (proxy-addr IP spoofing, websocket-driver,
+node-forge, body-parser DoS, grpc-js, qs …). *Fix:* compatible updates only
+(express 4.22.3; firebase-admin kept at v12). `npm audit`: 0.
+
+### LOW
+
+- **L1 — Rider position fields unvalidated:** `riderAt` must now be the server
+  time, `riderAccuracy` a bounded number.
+- **L2 — Fractional quantities** accepted by the order rule: `qty is int`.
+- **L3 — Outbound calls without timeouts** (GST, Razorpay, Twilio, Uber,
+  WhatsApp) could hang a request: 15 s timeouts added.
+- **L4 — Invoice page renders anything put in its link** under the official
+  domain: now states it is a customer copy, not a tax invoice or proof of
+  payment. (Real fix: server-signed invoices.)
+
+## Secrets
+
+- **Working tree:** clean. No secret in code, HTML, config or the APK source.
+- **Git history (public repo):** four credentials committed once (before the
+  August pass) are still retrievable: Message Central **OTP auth token** and
+  **customer id**, sandbox.co.in **GST API key** and **API secret** (plus the
+  old in-app admin password, whose feature no longer exists). Values not
+  printed here. **Rotate them if not already done** — this audit could not
+  check without using them. Deleting from the tree does not remove them from
+  history; a history rewrite is destructive and was not done.
+- **APK:** the OTP token and GST key are injected at build time and therefore
+  extractable from any release APK until the backend takes those calls over.
+- **Debug signing key** `android/app/keystores/debug.keystore` (password
+  `android`) is committed — see R3.
+
+## Remaining risks (not fixed — need a decision or the backend)
+
+| # | Risk | Severity | Why it remains / what closes it |
+|---|---|---|---|
+| R1 | **Customer identity is not verified server-side.** OTP, password and rate limits run on the phone; Firestore sees only an anonymous uid. Anyone can write an order with any name, phone, GSTIN or `b2b` tier straight to Firestore. Price-check and the hold rule contain the damage, but impersonated orders are possible. | High | Deploy the backend (server OTP + JWT), or switch the app to Firebase Phone Auth and have the rules require `order.phone == request.auth.token.phone_number`. |
+| R2 | **Wallet / business-credit top-up is simulated.** With no Razorpay key the app shows a fake checkout and credits the balance; the balance only exists on the phone and only gates the "Business credit" option. Not changed: removing it would make business credit unusable for every B2B customer — a business decision. | High | Decide how B2B credit should work (office-set credit limit in `customer_accounts.admin`, or real top-ups via the backend + Razorpay signature check). |
+| R3 | **Debug APKs distributed, signed with a public key.** Anyone can sign a look-alike APK that installs as an *update* over the real app on sideloaded phones; debug builds are also debuggable. | High | Distribute release builds signed with a private key (the `build-release-aab` workflow exists). Switching signature means one reinstall per phone. |
+| R4 | Leaked OTP/GST credentials in history (above). | High until rotated | Rotate. |
+| R5 | OTP token + GST key extractable from the APK. | Medium | Backend. |
+| R6 | Single admin account, no roles, no MFA. | Medium | Enable MFA on the admin Firebase account; roles need the backend or custom claims. |
+| R7 | Test number `9000000000` + `0000` signs in on every build. | Low | Intended for testing; remove from release builds if not needed for Play review. |
+| R8 | `customer_accounts.bankVerified` and GST status are reported by the app, not verified by the server. | Low | Backend / cron re-verification (`reverify-business` covers GST). |
+| R9 | Build-tool advisories in `@capacitor/cli` (tar/glob/minimatch). CI-only. | Low | Capacitor 8 major upgrade. |
+
+## Not tested here
+
+- Customer journeys in the app UI (registration, login, checkout, tracking) —
+  not clicked through: doing so writes to the **live** Firestore project.
+  Logic and rules are covered by the suites above.
+- Admin website UI against production — not logged in (no admin credential).
+- Backend routes end-to-end — the backend is not deployed; modules load and
+  unit tests pass.
+- Live OTP / GST / GoFrugal / Razorpay calls — would spend real credits or
+  need credentials this audit does not hold.
+- APK build — run by GitHub Actions on this branch (see the PR); not built
+  locally (no Android SDK on this machine).
+
+## Deploying this change (not done automatically)
+
+1. Merge the branch after review.
+2. `firebase deploy --only firestore:rules,hosting --project modern-dairy-pune`
+   — rules and the admin/rider/invoice pages go together (the admin site
+   writes the new hold markers; the rules stop the old list being public).
+3. Open the admin website once: it migrates existing holds to the new format.
+4. Build and release a new APK.

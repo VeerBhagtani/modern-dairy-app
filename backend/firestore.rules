@@ -35,7 +35,9 @@ service cloud.firestore {
     function isValidOrderItem(item) {
       return item.keys().hasAll(['pk', 'vid', 'qty', 'price'])
              && item.price is number && item.price > 0 && item.price <= 100000
-             && item.qty is number && item.qty > 0 && item.qty <= 1000
+             // Whole units only: a fractional qty (0.01 of a ₹2000 crate) is
+             // never a real cart line. The app always sends integers.
+             && item.qty is int && item.qty > 0 && item.qty <= 1000
              && item.pk is string && item.pk.size() > 0 && item.pk.size() <= 128
              && item.vid is string && item.vid.size() > 0 && item.vid.size() <= 64;
     }
@@ -113,7 +115,11 @@ service cloud.firestore {
                     && strOk(request.resource.data.company, 200)
                     && strOk(request.resource.data.gstin, 20)
                     && strOk(request.resource.data.address, 500)
-                    && strOk(request.resource.data.payment, 40)
+                    // Only the app's own three methods. A free-text value
+                    // ("paid", "prepaid") would read as settled to whoever
+                    // looks at the order later.
+                    && (request.resource.data.get('payment', null) == null
+                        || request.resource.data.payment in ['credit', 'cod', 'online'])
                     && notBlocked(request.resource.data);
 
       // Owner can read their own order (powers live status sync back to the
@@ -174,18 +180,38 @@ service cloud.firestore {
              && request.resource.data.riderName.size() > 0
              && request.resource.data.riderName.size() <= 80
              && strOk(request.resource.data.riderPhone, 20)
+             // The time is the server's (serverTimestamp()), so nobody can
+             // back- or forward-date a position, and accuracy stays a number.
+             && request.resource.data.riderAt == request.time
+             && (request.resource.data.get('riderAccuracy', null) == null
+                 || (request.resource.data.riderAccuracy is number
+                     && request.resource.data.riderAccuracy >= 0
+                     && request.resource.data.riderAccuracy <= 100000))
              // Tracking cannot outlive the delivery: the admin sets active
              // false when the status moves on, and writes stop being accepted.
              && resource.data.active == true;
     }
     match /deliveries/{orderNo} {
-      allow get: if request.auth != null;      // must know the order number
+      // Must know the code, AND the trip must still be running. A delivery
+      // holds the customer's name, phone and address; once the office closes
+      // it (active:false) the rider who had the link, and anyone who later
+      // finds an old link or a legacy order-number id, can no longer read it.
+      // resource == null keeps "no such code" a clean not-found.
+      allow get: if isAdmin()
+                 || (request.auth != null && (resource == null || resource.data.active == true));
       allow list: if isAdmin();                // never enumerable
       allow create, delete: if isAdmin();
       allow update: if isAdmin() || isDeliveryLocationUpdate();
     }
+    // One document per blocked phone, id "h_<sha256(phone)>", so the app can
+    // ask "am I on hold?" about its own number only. This used to be one
+    // public document listing every hash: an unsalted SHA-256 of a 10-digit
+    // mobile number is reversed by brute force in minutes, which published
+    // who was on a payment hold. get, never list — and the old list document
+    // ("hashes") is admin-only now.
     match /order_blocks_public/{docId} {
-      allow read: if true;          // opaque phone hashes only — for app UX
+      allow get: if docId != 'hashes' || isAdmin();
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
@@ -298,10 +324,22 @@ service cloud.firestore {
       allow list, delete: if isAdmin();
     }
 
-    // Everything else (customers, wallet ledgers, admin audit log, OTP
-    // challenges) holds personal/financial data — admin-only, no exceptions.
-    match /{document=**} {
-      allow read, write: if isAdmin();
+    // Admin audit trail: append-only, even for the admin. A stolen admin
+    // session must not be able to erase the record of what it did. The cron
+    // scripts use a service account and are not bound by these rules.
+    match /admin_audit_log/{entryId} {
+      allow create: if isAdmin()
+                    && request.resource.data.keys().hasOnly(['action', 'detail', 'by', 'at'])
+                    && request.resource.data.at == request.time;
+    }
+
+    // Everything else (customers, wallet ledgers, OTP challenges) holds
+    // personal/financial data — admin-only, no exceptions. Rules OR together,
+    // so this catch-all names the collection and leaves the audit log out:
+    // otherwise its admin write would override the append-only rule above.
+    match /{coll}/{document=**} {
+      allow read: if isAdmin();
+      allow write: if isAdmin() && coll != 'admin_audit_log';
     }
   }
 }

@@ -18,6 +18,8 @@ async function authHeader() {
 async function createOrder({ amountInRupees, receipt, notes }) {
   const auth = await authHeader();
   const res = await fetch(`${BASE_URL}/orders`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { Authorization: auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({

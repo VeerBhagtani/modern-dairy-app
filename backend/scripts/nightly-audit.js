@@ -160,9 +160,17 @@ async function setMaintenance(token, on, message) {
 }
 
 /* ── Deterministic checks CI can genuinely run ── */
+// The checks never need a credential, and they also run right after
+// AI-proposed edits are applied — so they get an environment with every
+// secret removed, and code that was not reviewed yet cannot read one.
+const CHECK_ENV = (() => {
+  const env = { ...process.env };
+  for (const k of ['FCM_SERVICE_ACCOUNT_JSON', 'ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']) delete env[k];
+  return env;
+})();
 function runCheck(label, cmd) {
   try {
-    const out = execSync(cmd, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000 });
+    const out = execSync(cmd, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 300000, env: CHECK_ENV });
     return { label, passed: true, output: out.slice(-4000) };
   } catch (e) {
     const out = ((e.stdout || '') + '\n' + (e.stderr || '')).slice(-4000);

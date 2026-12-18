@@ -25,6 +25,8 @@ function basicAuth(sid, token) {
 async function sendOTP(phoneE164) {
   const { accountSid, authToken, serviceSid } = await creds();
   const res = await fetch(`${BASE_URL}/Services/${serviceSid}/Verifications`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: {
       Authorization: basicAuth(accountSid, authToken),
@@ -44,6 +46,8 @@ async function sendOTP(phoneE164) {
 async function checkOTP(phoneE164, code) {
   const { accountSid, authToken, serviceSid } = await creds();
   const res = await fetch(`${BASE_URL}/Services/${serviceSid}/VerificationCheck`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: {
       Authorization: basicAuth(accountSid, authToken),

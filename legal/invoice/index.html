@@ -70,6 +70,12 @@
   const rs = v => '₹' + num(v).toLocaleString('en-IN', { minimumFractionDigits:2, maximumFractionDigits:2 });
   const when = v => { const d = new Date(v); return isNaN(d) ? '' : d.toLocaleString('en-IN', { day:'numeric', month:'short', year:'numeric', hour:'numeric', minute:'2-digit' }); };
 
+  /* Everything on this page comes from the link itself (the app packs the
+     order into the #fragment; it never reaches a server). That also means
+     anyone can write a link that renders any figures here, under this
+     domain — so the page says plainly what it is, and must never present
+     itself as a tax invoice or a receipt. A verifiable invoice needs a
+     server-signed copy (backend). */
   function read(){
     const h = location.hash.slice(1);
     if(!h) return null;
@@ -131,6 +137,7 @@
       <div class="grand"><span>Total</span><span>${rs(d.tot)}</span></div>
     </div>
     <div class="foot">FSSAI licensed · Thank you for your business</div>
+    <div class="foot small">Customer copy, generated on the customer's phone from their order. It is not a tax invoice and not proof of payment — the GST invoice of record is the one issued by Modern Dairy.</div>
   </article>`;
 
   const print = () => { try{ window.print(); }catch(e){} };

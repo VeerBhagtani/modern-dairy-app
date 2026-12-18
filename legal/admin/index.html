@@ -347,12 +347,40 @@ let blockList = { blockedPhones:[], entries:[] };
 async function loadBlocks(){
   try{ const d=await getDoc(doc(db,'order_blocks','list')); blockList = d.exists()?{ blockedPhones:d.data().blockedPhones||[], entries:d.data().entries||[] }:{ blockedPhones:[], entries:[] }; }
   catch(e){ blockList={ blockedPhones:[], entries:[] }; }
+  syncPublicBlocks();
   if(tab==='controls') render();
 }
+// Once per session, make the per-number public docs match the real list —
+// this carries holds placed before the per-number format over to it, and
+// empties the old public list of every hash. Idempotent; failures are left
+// for the next load (enforcement never depends on it: that is the order rule).
+let publicBlocksSynced = false;
+async function syncPublicBlocks(){
+  if(publicBlocksSynced) return;
+  publicBlocksSynced = true;
+  try{
+    const batch = writeBatch(db);
+    for(const h of await Promise.all((blockList.blockedPhones||[]).map(sha256Hex))) batch.set(doc(db,'order_blocks_public',blockDocId(h)), { blocked:true });
+    batch.set(doc(db,'order_blocks_public','hashes'), { hashes: [] });
+    await batch.commit();
+  }catch(e){ publicBlocksSynced = false; console.warn('Could not sync public hold markers:', e); }
+}
+/* The app learns it is on hold by fetching order_blocks_public/h_<its own
+   phone's hash>. This used to be one public document listing every hash,
+   and an unsalted SHA-256 of a mobile number is reversed by brute force in
+   minutes, so the whole hold list was effectively public. Now there is one
+   document per blocked number, which the rules let anyone fetch by id but
+   never list; the old list document is emptied. */
+const blockDocId = h => 'h_' + h;
 async function writeBlocks(phones, entries){
-  const hashes = await Promise.all(phones.map(sha256Hex));
+  const before = new Set(await Promise.all((blockList.blockedPhones||[]).map(sha256Hex)));
+  const after = new Set(await Promise.all(phones.map(sha256Hex)));
   await setDoc(doc(db,'order_blocks','list'), { blockedPhones:phones, entries });
-  await setDoc(doc(db,'order_blocks_public','hashes'), { hashes });
+  const batch = writeBatch(db);
+  for(const h of after) batch.set(doc(db,'order_blocks_public',blockDocId(h)), { blocked:true });
+  for(const h of before) if(!after.has(h)) batch.delete(doc(db,'order_blocks_public',blockDocId(h)));
+  batch.set(doc(db,'order_blocks_public','hashes'), { hashes: [] });
+  await batch.commit();
   blockList = { blockedPhones:phones, entries };
 }
 // kind is 'hold' (temporary, e.g. payment pending) or 'stop' (supply ended).
@@ -931,8 +959,12 @@ function openModal(id){
     <div style="border-top:1px solid var(--line);margin:10px 0;padding-top:10px;">
       ${(o.items||[]).map(i=>`<div class="row"><span>${esc(i.name)} (${esc(i.label||'')}) × ${esc(i.qty)}</span><span>${money(Number(i.price)*Number(i.qty))}</span></div>`).join('')}
     </div>
+    <div class="row"><span class="muted">Subtotal</span><span>${money(o.subtotal)}</span></div>
+    <div class="row"><span class="muted">GST</span><span>${money(o.gst)}</span></div>
+    ${o.delivery?`<div class="row"><span class="muted">Delivery</span><span>${money(o.delivery)}</span></div>`:''}
     ${o.platform?`<div class="row"><span class="muted">Platform fee</span><span>${money(o.platform)}</span></div>`:''}
     <div class="row" style="border-top:1px solid var(--line);padding-top:10px;font-weight:700;"><span>Total</span><span>${money(o.total)}</span></div>
+    <div class="row"><span class="muted">Payment</span><span>${paymentLabel(o.payment)}</span></div>
     ${o.status==='cancelled' ? `
     <div class="muted" style="margin:14px 0 4px;font-weight:600;font-size:.85rem;">STATUS</div>
     <div class="status-btns"><button class="on" disabled style="background:#fbe4e2;color:var(--bad);border-color:#f3c6c2;cursor:default;">Cancelled by customer</button></div>` : o.status==='denied' ? `
@@ -969,6 +1001,8 @@ function closeModal(){ document.getElementById('modal-bg')?.classList.remove('on
 async function setStatus(id, status){
   try{
     await updateDoc(doc(db, 'orders', id), { status, statusUpdatedAt: serverTimestamp() });
+    const o = orders.find(x => x.id === id);
+    logAdmin('order_status', `${(o && (o.orderNo || o.id)) || id}: ${(o && o.status) || '?'} → ${status}`);
     const code = await syncDelivery(id, status);
     closeModal();
     if(code) openModal(id);   // the rider link is right there to send
@@ -1053,9 +1087,20 @@ function riderLinkHtml(o){
     </div>
   </div>`;
 }
+/* What the customer chose at checkout. Nothing here was verified by a
+   payment gateway: the app has no server to confirm a payment with, so an
+   "online" order is flagged rather than shown as paid. */
+function paymentLabel(p){
+  if(p === 'cod') return 'Pay on delivery';
+  if(p === 'credit') return 'Business credit (to invoice)';
+  if(p === 'online') return '<b style="color:var(--bad);">Online — NOT verified, collect payment</b>';
+  return esc(p || '—');
+}
 async function denyOrder(id, deniedBy, deniedReason){
   try{
     await updateDoc(doc(db, 'orders', id), { status: 'denied', deniedBy, deniedReason, statusUpdatedAt: serverTimestamp() });
+    const o = orders.find(x => x.id === id);
+    logAdmin('order_denied', `${(o && (o.orderNo || o.id)) || id} by ${deniedBy || '?'}: ${deniedReason || ''}`);
     await syncDelivery(id, 'denied');
     closeModal();
   }catch(e){ alert('Could not deny order: ' + e.message); }

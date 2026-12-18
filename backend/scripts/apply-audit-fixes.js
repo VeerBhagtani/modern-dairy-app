@@ -75,7 +75,37 @@ async function patchDoc(token, docPath, fields) {
   if (!res.ok) throw new Error(`patch ${docPath} failed (${res.status}): ${await res.text()}`);
 }
 function sh(cmd, opts = {}) { return execSync(cmd, { cwd: REPO_ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], ...opts }); }
-function shOk(cmd) { try { sh(cmd); return true; } catch (e) { return false; } }
+function shOk(cmd, opts) { try { sh(cmd, opts); return true; } catch (e) { return false; } }
+
+/* SECURITY — which pull request may be run here.
+   This repository is public, so anyone can fork it and open a pull request
+   from a branch they name `nightly-audit/anything`. This job used to pick the
+   newest such PR by branch name alone, check it out, and run its
+   `npm run test:security` with FCM_SERVICE_ACCOUNT_JSON (full read/write on
+   every Firestore document) in the environment: a stranger's script, run
+   with the keys to the whole database, the next time the office pressed
+   "Apply". Now a PR qualifies only if it was opened from THIS repository
+   (not a fork) by the GitHub Actions bot that the nightly audit runs as. */
+const AUDIT_BOT_LOGINS = new Set(['app/github-actions', 'github-actions[bot]', 'github-actions']);
+function pickAuditPr(prs) {
+  return (Array.isArray(prs) ? prs : [])
+    .filter(p => String(p.headRefName || '').startsWith('nightly-audit/'))
+    .filter(p => p.isCrossRepository === false)
+    .filter(p => p.author && AUDIT_BOT_LOGINS.has(String(p.author.login || '')))
+    .sort((a, b) => b.number - a.number)[0] || null;
+}
+
+/* Defence in depth for the PR's own code: the tests run with no secrets in
+   their environment, so even a PR that slipped past pickAuditPr has nothing
+   to steal. And nothing is spawned after them: the PR's code could have
+   planted a git config or hook that runs with whatever environment the next
+   command has, so the result is written back with fetch(), in-process. */
+const SECRET_ENV = ['FCM_SERVICE_ACCOUNT_JSON', 'GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'ACTIONS_RUNTIME_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN', 'ACTIONS_ID_TOKEN_REQUEST_URL'];
+function untrustedEnv(env) {
+  const out = { ...env };
+  for (const k of SECRET_ENV) delete out[k];
+  return out;
+}
 
 async function main() {
   const sa = JSON.parse(process.env.FCM_SERVICE_ACCOUNT_JSON || '{}');
@@ -91,9 +121,8 @@ async function main() {
   // 1. Newest open audit PR.
   let pr;
   try {
-    const prs = JSON.parse(sh('gh pr list --state open --json number,headRefName,title --limit 50'));
-    const audits = prs.filter(p => String(p.headRefName || '').startsWith('nightly-audit/')).sort((a, b) => b.number - a.number);
-    pr = audits[0];
+    const prs = JSON.parse(sh('gh pr list --state open --json number,headRefName,title,isCrossRepository,author --limit 50'));
+    pr = pickAuditPr(prs);
   } catch (e) { await finish('could not list PRs: ' + e.message.slice(0, 120)); return; }
   if (!pr) { console.log('No open audit fix PR found.'); await finish('no open audit fix PR to apply'); return; }
   console.log(`Applying PR #${pr.number}: ${pr.title}`);
@@ -101,12 +130,14 @@ async function main() {
   // 2. Check it out and re-run the tests.
   try { sh(`gh pr checkout ${pr.number}`); }
   catch (e) { await finish(`could not check out PR #${pr.number}`); return; }
-  sh('npm ci --ignore-scripts');
-  sh('cd backend && npm ci --ignore-scripts');
-  const testsPass = shOk('npm run test:security') && shOk('node scripts/check-no-secrets.js') && shOk('node scripts/check-secrets-placeholder.js');
+  const safe = { env: untrustedEnv(process.env) };
+  const testsPass = shOk('npm ci --ignore-scripts', safe)
+    && shOk('cd backend && npm ci --ignore-scripts', safe)
+    && shOk('npm run test:security', safe)
+    && shOk('node scripts/check-no-secrets.js', safe)
+    && shOk('node scripts/check-secrets-placeholder.js', safe);
   if (!testsPass) {
     console.log('Tests FAILED on the PR — not merging.');
-    sh('git checkout master');
     await finish(`tests failed on PR #${pr.number} — not applied (left open for review)`);
     return;
   }
@@ -119,12 +150,11 @@ async function main() {
   // without a human reading the diff. So this job checks the tests pass, then
   // hands the PR back to you to review + merge on GitHub. It touches nothing
   // in production.
-  shOk('git checkout master');
   await finish(`PR #${pr.number} passed the tests and is READY FOR YOUR REVIEW — open it on GitHub, read the diff, and merge it yourself if it's good. (Automation does not merge or deploy.)`);
   console.log(`Validated PR #${pr.number}. Left for human review — nothing merged or deployed.`);
 }
 
-main().catch(async (e) => {
+if (require.main === module) main().catch(async (e) => {
   console.error('apply-audit-fixes failed:', e);
   try {
     const sa = JSON.parse(process.env.FCM_SERVICE_ACCOUNT_JSON);
@@ -133,3 +163,5 @@ main().catch(async (e) => {
   } catch (_) {}
   process.exit(1);
 });
+
+module.exports = { pickAuditPr, untrustedEnv };

@@ -11,6 +11,8 @@ async function sendTextMessage({ toPhoneE164, body, phoneNumberId }) {
     throw err;
   }
   const res = await fetch(`https://graph.facebook.com/${API_VERSION}/${phoneNumberId}/messages`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({

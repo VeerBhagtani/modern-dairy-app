@@ -19,6 +19,8 @@ async function authenticate() {
   }
 
   const res = await fetch(`${BASE_URL}/authenticate`, {
+    // A provider that never answers must not hold the request open forever.
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: {
       'x-api-key': apiKey,
@@ -58,6 +60,7 @@ async function getAccessToken(forceRefresh = false) {
 // tested and turned out to be wrong; fixed after verifying live via curl).
 async function callVerify(gstin, token, apiKey) {
   return fetch(`${BASE_URL}/gst/compliance/public/gstin/verify`, {
+    signal: AbortSignal.timeout(15000),
     method: 'POST',
     headers: {
       authorization: token,
