@@ -80,6 +80,10 @@ router.post('/', writeLimiter, async (req, res) => {
         const pSnap = productSnaps[idx];
         if (!pSnap.exists) throw httpError(400, `Product ${req_i.productId} does not exist`);
         const product = pSnap.data();
+        // A product the office has taken off sale (active:false) is hidden in
+        // the app, but this route priced and accepted it anyway, so a direct
+        // API call could still order a delisted (e.g. recalled) item.
+        if (product.active === false) throw httpError(400, `${product.name || req_i.productId} is not available to order`);
         const variant = (product.variants || []).find(v => v.id === req_i.variantId);
         if (!variant) throw httpError(400, `Variant ${req_i.variantId} not found on ${req_i.productId}`);
         if (variant.stock === 'out') throw httpError(400, `${product.name} (${variant.label}) is out of stock`);

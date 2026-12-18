@@ -13,7 +13,10 @@ async function signingKey() {
 async function issueTokens(user) {
   const key = await signingKey();
   const accessToken = jwt.sign({ sub: user.id, type: 'access' }, key, { expiresIn: ACCESS_TTL, algorithm: 'HS256' });
-  const refreshToken = jwt.sign({ sub: user.id, type: 'refresh' }, key, { expiresIn: REFRESH_TTL, algorithm: 'HS256' });
+  // `v` ties the refresh token to the account's tokenVersion, so logging out
+  // (which bumps the version) cancels it; see /auth/refresh and /auth/logout.
+  const v = Number.isInteger(user.tokenVersion) && user.tokenVersion >= 0 ? user.tokenVersion : 0;
+  const refreshToken = jwt.sign({ sub: user.id, type: 'refresh', v }, key, { expiresIn: REFRESH_TTL, algorithm: 'HS256' });
   return { accessToken, refreshToken };
 }
 

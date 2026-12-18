@@ -177,3 +177,108 @@ node-forge, body-parser DoS, grpc-js, qs …). *Fix:* compatible updates only
    writes the new hold markers; the rules stop the old list being public).
 3. Open the admin website once: it migrates existing holds to the new format.
 4. Build and release a new APK.
+
+---
+
+# Second pass — same day
+
+A second, independent pass over the whole repository after the commit above.
+It re-read the rules, every backend route, middleware and integration client,
+the admin/rider/invoice pages and the app's render paths, the Android
+manifest/activity/Gradle/Capacitor config, every workflow and cron script, and
+re-ran the scans. Everything the first pass fixed was re-checked and holds. The
+new findings below are almost all in the **backend, which is not deployed** —
+they would have gone live with it.
+
+## New findings fixed
+
+**P2-1 — HIGH (backend) — Anyone could open a wholesale account.**
+`POST /auth/b2b/verify-otp` created a `customerType: 'b2b'` account for any
+phone that passed OTP; the GSTIN was optional and never checked by the
+server. `customerType` sets the price tier (`services/pricing.js`), so every
+caller could buy at wholesale prices and skip the delivery fee. *Fix:* a new
+business account needs a GSTIN the server itself verifies as **Active** with
+the GST provider at sign-up; the result is stored as `gstVerified`. If GST
+checks are unavailable, no business account is created (fails closed).
+Existing accounts keep their type, and a personal account still cannot
+upgrade itself through the b2b route.
+
+**P2-2 — HIGH (backend) — An admin session could plant the JWT signing key.**
+`jwt-signing-key` was in `KNOWN_SECRETS`, the list `POST /admin/secrets` may
+overwrite. A stolen admin session (4 h) could set a key it knows and then mint
+admin and customer tokens indefinitely — surviving a password reset, which
+revokes Firebase sessions but not this service's JWTs. The Twilio OTP
+credentials were in the same list; whoever controls that account reads every
+customer sign-in code (the reason Message Central and recovery secrets were
+already excluded). *Fix:* both removed from the admin-writable list and read
+by raw secret id (owner sets them with `gcloud`). README updated.
+
+**P2-3 — MEDIUM (backend) — Refresh tokens could not be revoked; no logout.**
+A 30-day refresh token stayed valid whatever happened. *Fix:* refresh tokens
+carry the account's `tokenVersion`; new `POST /auth/logout` (access token
+required) bumps it, killing every refresh token issued so far. Tokens issued
+before this change count as version 0, so nobody is signed out by the deploy.
+
+**P2-4 — MEDIUM (backend) — Delisted products could be ordered.** The app
+hides `active: false` products, but `POST /orders` priced and accepted them.
+*Fix:* refused with 400.
+
+**P2-5 — LOW (backend) — Admin "confirm top-up" credited any ledger entry.**
+A debit or rejected entry's amount could be added to the balance. *Fix:* only
+`topup_requested` entries in `pending_confirmation`, with a positive amount.
+
+**P2-6 — LOW (backend) — Provider error bodies sent to the caller.** GST and
+SMS failures returned up to 300 characters of the provider's raw response
+(account ids, internal codes). *Fix:* logged server-side; caller gets a fixed
+message. Also fixed: a `null` company on b2b sign-up was refused as "too long".
+
+**P2-7 — LOW (CI) — Workflow hardening.** `deploy-backend` pasted its
+dispatch inputs into the shell script (`${{ }}` is substituted before bash
+parses it); they now arrive as validated environment variables. The release
+keystore secret likewise moves to `env`. Eight workflows had no `permissions:`
+block (so got the repo's default token scope); each now declares
+`contents: read`.
+
+**P2-8 — LOW (admin site) — Customer text in the admin assistant's prompt.**
+Order names and item names (typed by anyone with the app) went verbatim into
+the Claude system prompt, so a crafted name could pose as instructions.
+Write tools already needed the operator's confirmation; now the data is also
+flattened to one line, length-capped, and the prompt marks it as untrusted.
+
+## Checked and found sound (no change)
+
+Rules: field allowlists, owner checks, cancel window, audit log, deliveries,
+hold markers, device tokens, driver requests, account ids. XSS: every
+interpolation of customer-, rider- or provider-supplied text in the admin,
+app, rider and invoice pages is escaped (`esc()`, `textContent`, `confirm()`);
+the assistant's output is escaped before formatting. Android: no exported
+components besides the launcher, backup off, WebView debugging off, mixed
+content off, external URLs handed to the OS. Backend: JWT algorithm pinned,
+admin login timing-safe, recovery flow, CORS allowlist, Helmet, body limits,
+mass-assignment allowlists, GoFrugal bill idempotency. The nightly AI audit
+reads only repo files, never customer data.
+
+## Scans and tests run in this pass
+
+| Check | Result |
+|---|---|
+| New suite `tests/security-pass2-2026-12.test.mjs` — drives the real auth, order and admin routes over HTTP with in-memory Firestore/providers | **60/60 pass**; against the pre-fix code **35 fail** and the run stops at the assistant checks (every finding reproduces) |
+| All other suites (frontend 59, backend 35, admin-recovery 19, hardening 54, bills 137, gofrugal 27, cancel-visibility 16) | **all pass** (347) |
+| `node --check` on every backend file and all 13 inline page scripts | 0 errors |
+| `npm audit --omit=dev` (app) / `npm audit` (backend) | 0 / 0 |
+| `npm audit` (app incl. build tooling) | 5, all in `@capacitor/cli` (CI-only, R9) |
+| `check-no-secrets`, `check-secrets-placeholder`, scan of this diff | clean |
+| Git-history scan (all branches, values never printed) | the same 4 credentials as above; Anthropic/AWS/private-key hits are placeholders and scanner regexes; `AIza…` are Firebase web keys (public by design) |
+| `npx cap sync android` | succeeds |
+| Firestore rules emulator | **NOT RUN** — firebase-tools now needs Java 25, this PC has Java 8. Rules were not changed in this pass. |
+| APK build | **NOT RUN** — no Android SDK here and no `gh` CLI to dispatch the workflow. This pass changes no file that goes into the APK (`www/`, `android/`). |
+
+## Still open
+
+Unchanged from the table above: R1–R9. Additions:
+
+| # | Risk | Severity |
+|---|---|---|
+| R10 | Two simultaneous first sign-ins for one phone can create two backend customer records (no unique phone index). | Low — backend only |
+| R11 | The backend's own admin JWT (`/admin/login`) cannot be revoked before its 4 h expiry. The admin website uses Firebase sessions, which a password reset does revoke. | Low |
+| R12 | Rate limits are per Cloud Run instance (in-memory). Fine on one instance; needs a shared store before scaling out. | Low |

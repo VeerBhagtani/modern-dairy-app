@@ -7,6 +7,10 @@ on:
     - cron: '*/3 * * * *'
   workflow_dispatch: {}
 
+# Least privilege: the job token can read the repo and nothing else.
+permissions:
+  contents: read
+
 jobs:
   send:
     runs-on: ubuntu-latest

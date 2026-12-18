@@ -170,8 +170,16 @@ router.post('/wallet/:customerId/confirm-topup', writeLimiter, async (req, res) 
       if (!entrySnap.exists) throw new Error('Ledger entry not found');
       const entry = entrySnap.data();
       if (entry.status === 'settled') throw new Error('Already settled');
+      // Only a customer's pending deposit request can be settled. Any other
+      // ledger entry (a debit, a refund, an already-rejected request) used to
+      // be accepted too, and its amount was added to the balance.
+      if (entry.type !== 'topup_requested' || entry.status !== 'pending_confirmation') {
+        throw new Error('Only a pending deposit request can be confirmed');
+      }
+      const amount = Number(entry.amount);
+      if (!Number.isFinite(amount) || amount <= 0) throw new Error('Ledger entry has no valid amount');
 
-      const newBalance = Number(custSnap.data().balance || 0) + Number(entry.amount);
+      const newBalance = Number(custSnap.data().balance || 0) + amount;
       tx.update(custRef, { balance: newBalance });
       tx.update(entryRef, { status: 'settled', settledAt: FieldValue.serverTimestamp(), settledBy: req.adminId, newBalance });
       return newBalance;

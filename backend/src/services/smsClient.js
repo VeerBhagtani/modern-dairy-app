@@ -7,11 +7,14 @@ const { getSecret } = require('./secretManager');
 const BASE_URL = 'https://verify.twilio.com/v2';
 
 async function creds() {
-  const accountSid = await getSecret('twilio_account_sid');
-  const authToken = await getSecret('twilio_auth_token');
-  const serviceSid = await getSecret('twilio_verify_service_sid');
+  // Raw secret ids, NOT KNOWN_SECRETS aliases: whoever controls this account
+  // can read every customer sign-in code, so the admin API must not be able
+  // to swap it. Set them with `gcloud secrets` (project owner only).
+  const accountSid = await getSecret('twilio-account-sid');
+  const authToken = await getSecret('twilio-auth-token');
+  const serviceSid = await getSecret('twilio-verify-service-sid');
   if (!accountSid || !authToken || !serviceSid) {
-    const err = new Error('SMS/OTP provider is not configured yet. Add Twilio credentials in Admin Panel → API keys.');
+    const err = new Error('SMS/OTP provider is not configured yet.');
     err.code = 'NOT_CONFIGURED';
     throw err;
   }

@@ -5,6 +5,17 @@ const PROJECT_ID = process.env.GCP_PROJECT_ID;
 
 // Known integration keys the admin panel can configure. The value here is the
 // Secret Manager secret ID — must be [a-zA-Z0-9-_]+.
+//
+// Everything in this map can be OVERWRITTEN through POST /admin/secrets, so
+// it must not hold anything a stolen admin session could use to outlast a
+// password reset or take over customer accounts. Deliberately absent, and
+// read by raw secret id instead (owner-only, via gcloud):
+//   - jwt-signing-key: whoever knows it can mint admin and customer tokens
+//     forever. It used to be listed here, so an admin session could plant a
+//     key of its own choosing and keep access after the password was changed.
+//   - twilio-*: the customer OTP account. Whoever controls it can read every
+//     sign-in code (same reason as the Message Central and recovery secrets).
+//   - otp-*, admin-recovery-phones: see messageCentralClient / adminRecovery.
 const KNOWN_SECRETS = {
   gofrugal: 'gofrugal-api-key',
   gst_api_key: 'gst-api-key',
@@ -18,10 +29,6 @@ const KNOWN_SECRETS = {
   uber_customer_id: 'uber-direct-customer-id',
   gofrugal_outlet_id: 'gofrugal-outlet-id',
   gofrugal_company_id: 'gofrugal-company-id',
-  twilio_account_sid: 'twilio-account-sid',
-  twilio_auth_token: 'twilio-auth-token',
-  twilio_verify_service_sid: 'twilio-verify-service-sid',
-  'jwt-signing-key': 'jwt-signing-key',
 };
 
 const cache = new Map(); // secretId -> { value, fetchedAt }
@@ -68,7 +75,7 @@ async function setSecret(alias, value) {
 }
 
 async function secretStatus() {
-  const aliases = Object.keys(KNOWN_SECRETS).filter(a => a !== 'jwt-signing-key');
+  const aliases = Object.keys(KNOWN_SECRETS);
   const out = {};
   for (const alias of aliases) {
     const val = await getSecret(alias);

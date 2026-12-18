@@ -117,7 +117,9 @@ Firestore's default limits. The two things that matter as volume grows:
 
 - **SMS/OTP provider**: code targets Twilio Verify. Sign up at twilio.com,
   create a Verify Service, and store `twilio-account-sid`, `twilio-auth-token`,
-  `twilio-verify-service-sid` via the Admin Panel. Swap `src/services/smsClient.js`
+  `twilio-verify-service-sid` with `gcloud secrets create ... --data-file=-` (project
+  owner only — deliberately NOT settable through the admin API, since whoever
+  controls this account can read every sign-in code). Swap `src/services/smsClient.js`
   if you prefer a different provider (MSG91, Gupshup are common India alternatives).
 - **GST provider**: code targets Masters India's API shape as a reference. Confirm
   this matches whichever GSP you actually sign up with — see
