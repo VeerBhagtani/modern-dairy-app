@@ -4519,6 +4519,7 @@ async function riderPush(lat, lng, accuracy){
 async function riderStartTracking(){
   if(!RIDER.delivery) return;
   RIDER.error = null;
+  RIDER.startedAt = Date.now();
   const BG = window.Capacitor?.Plugins?.BackgroundGeolocation;
   if(BG){
     try{
@@ -4557,10 +4558,13 @@ async function riderStartTracking(){
 }
 /* A rough tower/Wi-Fi fix (worse than 60 m) would make the scooter jump
    around the customer's map, so it is skipped — unless nothing better has
-   come for 30 s, when a rough position beats a frozen one. */
+   come for 30 s (counted from the start of tracking when nothing has been
+   sent yet), when a rough position beats a frozen one. A network guess worse
+   than 1 km can put the rider in another city, so it is never sent. */
 function riderFixUsable(accuracy){
   if(accuracy == null || accuracy <= 60) return true;
-  const last = RIDER.lastFix ? Date.parse(RIDER.lastFix.at) : 0;
+  if(accuracy > 1000) return false;
+  const last = RIDER.lastFix ? Date.parse(RIDER.lastFix.at) : (RIDER.startedAt || 0);
   return Date.now() - last > 30000;
 }
 
